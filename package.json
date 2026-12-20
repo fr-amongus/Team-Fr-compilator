@@ -1,0 +1,97 @@
+{
+  "name": "team-fr-compilator",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Team Fr Compilator - Compilateur et lanceur d'applications locales Windows & Android",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "update:local": "npm run build && node scripts/update-local.mjs",
+    "preview": "vite preview",
+    "electron:dev": "npm run build && electron .",
+    "electron:build": "npm run build && electron-builder --win --x64 && node scripts/clean-release.mjs && npm run test:anti-blank",
+    "test:anti-blank": "node scripts/test-anti-blank.mjs",
+    "cap:sync": "npm run build && npx cap sync",
+    "cap:android": "npx cap open android"
+  },
+  "build": {
+    "appId": "com.teamfr.compilator",
+    "productName": "Team Fr Compilator",
+    "copyright": "Copyright © 2024 Team Fr",
+    "directories": {
+      "output": "release",
+      "buildResources": "build-resources"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "public/esbuild.wasm",
+      "build-resources/icon.ico",
+      "node_modules/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "dist",
+        "to": "app/dist",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build-resources/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Team Fr Compilator",
+      "installerLanguages": [
+        "fr_FR"
+      ],
+      "language": "1036"
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "Development"
+    }
+  },
+  "dependencies": {
+    "@capacitor/core": "^7.2.0",
+    "@capacitor/filesystem": "^7.1.0",
+    "esbuild-wasm": "^0.25.2",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^7.2.0",
+    "@capacitor/cli": "^7.2.0",
+    "@tailwindcss/vite": "^4.1.4",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "playwright-core": "^1.65.2",
+    "png-to-ico": "^3.0.2",
+    "tailwindcss": "^4.1.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

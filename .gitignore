@@ -1,0 +1,19 @@
+# Dependencies & Build outputs
+node_modules/
+dist/
+release/
+logs/
+*.tsbuildinfo
+
+# Local experiments, shared archives & user notes
+GPT_Team_Fr_Compilator/
+Team_Fr_Compilator_1.0.3_Partage/
+Team_Fr_Compilator_1.0.3_Partage.zip
+Texte/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
