@@ -1,10 +1,18 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import type { InstalledAppMetadata, StorageEnvironmentInfo } from './types/app';
+import type {
+  InstalledAppMetadata,
+  LoadedInputBundle,
+  StorageEnvironmentInfo,
+} from './types/app';
 import {
   deleteInstalledApp,
   getStorageEnvironmentInfo,
   listInstalledApps,
 } from './services/storage/appStorage';
+import {
+  exportBackupArchive,
+  importBackupArchive,
+} from './services/storage/backupService';
 import { HomeView } from './components/HomeView';
 import { InstallModal } from './components/InstallModal';
 import { SplashScreen } from './components/SplashScreen';
@@ -12,6 +20,7 @@ import { AppRunner } from './components/AppRunner';
 import { MetadataModal } from './components/MetadataModal';
 import { ExportNativeModal } from './components/ExportNativeModal';
 import { AppSettingsModal } from './components/AppSettingsModal';
+import { ChangelogModal } from './components/ChangelogModal';
 
 type ViewState =
   | { screen: 'home' }
@@ -20,7 +29,7 @@ type ViewState =
 
 type ModalState =
   | { open: false }
-  | { open: true; mode: 'create' }
+  | { open: true; mode: 'create'; initialBundle?: LoadedInputBundle | null }
   | { open: true; mode: 'update-files'; app: InstalledAppMetadata };
 
 export const App: React.FC = () => {
@@ -31,6 +40,10 @@ export const App: React.FC = () => {
   const [inspectingApp, setInspectingApp] = useState<InstalledAppMetadata | null>(null);
   const [exportApp, setExportApp] = useState<InstalledAppMetadata | null>(null);
   const [settingsApp, setSettingsApp] = useState<InstalledAppMetadata | null>(null);
+  const [showChangelog, setShowChangelog] = useState(false);
+  const [banner, setBanner] = useState<{ tone: 'success' | 'error'; text: string } | null>(
+    null
+  );
 
   const refreshData = useCallback(async () => {
     const [list, info] = await Promise.all([
@@ -86,11 +99,54 @@ export const App: React.FC = () => {
     });
   };
 
+  const handleExportBackup = async (singleApp?: InstalledAppMetadata) => {
+    try {
+      const res = await exportBackupArchive(singleApp ? [singleApp] : undefined);
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.fileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setBanner({
+        tone: 'success',
+        text: `Sauvegarde exportée : ${res.fileName} (${res.appCount} application${res.appCount > 1 ? 's' : ''}).`,
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Échec de l’export de sauvegarde.',
+      });
+    }
+  };
+
+  const handleImportBackupFile = async (file: File) => {
+    try {
+      const res = await importBackupArchive(file, 'overwrite');
+      await refreshData();
+      const total = res.importedCount + res.updatedCount;
+      setBanner({
+        tone: 'success',
+        text:
+          total > 0
+            ? `Sauvegarde restaurée : ${res.importedCount} ajoutée(s), ${res.updatedCount} mise(s) à jour (${res.appNames.join(', ')}).`
+            : 'Aucune application trouvée dans cette sauvegarde.',
+      });
+    } catch (err) {
+      setBanner({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Impossible de restaurer cette sauvegarde.',
+      });
+    }
+  };
+
   return (
     <>
       <HomeView
         apps={apps}
         envInfo={envInfo}
+        bannerMessage={banner}
+        onDismissBanner={() => setBanner(null)}
         onNewApp={() => setModal({ open: true, mode: 'create' })}
         onLaunchApp={handleLaunchApp}
         onChangeFiles={(app) => setModal({ open: true, mode: 'update-files', app })}
@@ -98,6 +154,12 @@ export const App: React.FC = () => {
         onInspectJson={(app) => setInspectingApp(app)}
         onExportNative={(app) => setExportApp(app)}
         onOpenSettings={(app) => setSettingsApp(app)}
+        onDropBundle={(bundle) =>
+          setModal({ open: true, mode: 'create', initialBundle: bundle })
+        }
+        onExportBackup={handleExportBackup}
+        onImportBackupFile={handleImportBackupFile}
+        onOpenChangelog={() => setShowChangelog(true)}
       />
 
       {view.screen === 'splash' && (
@@ -126,6 +188,7 @@ export const App: React.FC = () => {
         <InstallModal
           mode={modal.mode}
           existingApp={modal.mode === 'update-files' ? modal.app : undefined}
+          initialBundle={modal.mode === 'create' ? modal.initialBundle : undefined}
           onClose={() => setModal({ open: false })}
           onSuccess={handleModalSuccess}
         />
@@ -151,6 +214,10 @@ export const App: React.FC = () => {
           onClose={() => setSettingsApp(null)}
           onSaved={handleSettingsSaved}
         />
+      )}
+
+      {showChangelog && (
+        <ChangelogModal onClose={() => setShowChangelog(false)} />
       )}
     </>
   );

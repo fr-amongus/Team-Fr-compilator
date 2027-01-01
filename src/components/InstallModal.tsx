@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -24,6 +24,7 @@ import type {
   PresetIconKey,
 } from '../types/app';
 import {
+  loadFromDataTransfer,
   loadFromFileList,
   loadFromZipFile,
   pickFolderWithDirectoryPicker,
@@ -45,6 +46,7 @@ import { AppIcon } from './AppIcon';
 interface InstallModalProps {
   mode: 'create' | 'update-files';
   existingApp?: InstalledAppMetadata;
+  initialBundle?: LoadedInputBundle | null;
   onClose: () => void;
   onSuccess: (app: InstalledAppMetadata) => void;
 }
@@ -52,6 +54,7 @@ interface InstallModalProps {
 export const InstallModal: React.FC<InstallModalProps> = ({
   mode,
   existingApp,
+  initialBundle,
   onClose,
   onSuccess,
 }) => {
@@ -82,10 +85,29 @@ export const InstallModal: React.FC<InstallModalProps> = ({
 
   // Create-mode fields
   const [appName, setAppName] = useState('');
+  const [userEditedName, setUserEditedName] = useState(false);
   const [customIconUrl, setCustomIconUrl] = useState<string | undefined>(undefined);
+  const [userEditedIcon, setUserEditedIcon] = useState(false);
   const [selectedPresetIdx, setSelectedPresetIdx] = useState<number>(0);
 
+  const [isDragOver, setIsDragOver] = useState(false);
+
   const activePreset = ICON_PRESETS[selectedPresetIdx];
+
+  useEffect(() => {
+    if (initialBundle) {
+      void handleLoadedBundle(initialBundle);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialBundle]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSaving && !isProcessing) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isSaving, isProcessing, onClose]);
 
   const handleLoadedBundle = async (bundle: LoadedInputBundle, siteUrl?: string) => {
     setErrorMessage(null);
@@ -97,7 +119,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
     try {
       const result = await analyzeAndCompileBundle(bundle, {
         apiBaseUrl: apiBaseUrl.trim() || undefined,
-        envVars,
+        envVars: isUpdateMode ? envVars : undefined,
       });
       setBundleOrigin(bundle.originName);
       setCompiled(result);
@@ -107,17 +129,20 @@ export const InstallModal: React.FC<InstallModalProps> = ({
           result.fatalError || 'Impossible de compiler ou importer ce dossier.'
         );
       } else {
-        setEnvVars((prev) => ({
-          ...result.prefilledEnvVars,
-          ...prev,
-        }));
+        setEnvVars((prev) =>
+          isUpdateMode
+            ? { ...result.prefilledEnvVars, ...prev }
+            : { ...result.prefilledEnvVars }
+        );
         if (result.detectedEnvKeys.length > 0 || result.usesApiRoutes) {
           setShowSecretsPanel(true);
         }
         if (!isUpdateMode) {
-          setAppName((prev) => prev.trim() || result.suggestedName || bundle.originName);
-          if (result.suggestedIconDataUrl) {
-            setCustomIconUrl((prev) => prev || result.suggestedIconDataUrl);
+          if (!userEditedName) {
+            setAppName(result.suggestedName || bundle.originName);
+          }
+          if (!userEditedIcon) {
+            setCustomIconUrl(result.suggestedIconDataUrl);
           }
         }
       }
@@ -185,8 +210,8 @@ export const InstallModal: React.FC<InstallModalProps> = ({
       ],
     };
     setShowRemoteSite(false);
-    if (!isUpdateMode) {
-      setAppName((previous) => previous.trim() || destination.hostname.replace(/^www\./, ''));
+    if (!isUpdateMode && !userEditedName) {
+      setAppName(destination.hostname.replace(/^www\./, ''));
     }
     await handleLoadedBundle(bundle, destination.href);
   };
@@ -239,6 +264,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
     try {
       const dataUrl = await fileToResizedIconDataUrl(file);
       setCustomIconUrl(dataUrl);
+      setUserEditedIcon(true);
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Impossible de charger cette image.'
@@ -388,10 +414,43 @@ export const InstallModal: React.FC<InstallModalProps> = ({
           )}
 
           {/* Step 1: Source Selection */}
-          <div className="space-y-2.5">
-            <label className="block text-xs font-semibold tracking-wide text-slate-300 uppercase">
-              1. Source de l’application
-            </label>
+          <div
+            className={`space-y-2.5 rounded-2xl transition ${
+              isDragOver ? 'ring-2 ring-cyan-400 ring-offset-4 ring-offset-[#0d1424]' : ''
+            }`}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragOver(true);
+            }}
+            onDragLeave={() => setIsDragOver(false)}
+            onDrop={async (e) => {
+              e.preventDefault();
+              setIsDragOver(false);
+              if (isProcessing) return;
+              try {
+                const res = await loadFromDataTransfer(e.dataTransfer);
+                if (res && res.kind === 'bundle') {
+                  await handleLoadedBundle(res.bundle);
+                } else if (res && res.kind === 'backup') {
+                  setErrorMessage(
+                    'Ce fichier est une sauvegarde .tfc-backup.zip : déposez-le directement sur l’écran d’accueil ou utilisez « Restaurer ».'
+                  );
+                }
+              } catch (err) {
+                setErrorMessage(
+                  err instanceof Error ? err.message : 'Impossible de lire les éléments déposés.'
+                );
+              }
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <label className="block text-xs font-semibold tracking-wide text-slate-300 uppercase">
+                1. Source de l’application
+              </label>
+              <span className="text-[11px] text-slate-500">
+                Glisser-déposer dossier ou .zip accepté
+              </span>
+            </div>
 
             <div
               className={`grid grid-cols-1 gap-3 ${!isUpdateMode ? 'sm:grid-cols-3' : 'sm:grid-cols-2'}`}
@@ -640,7 +699,10 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                   id="tfc-app-name"
                   type="text"
                   value={appName}
-                  onChange={(e) => setAppName(e.target.value)}
+                  onChange={(e) => {
+                    setAppName(e.target.value);
+                    setUserEditedName(e.target.value.trim().length > 0);
+                  }}
                   placeholder="Ex. Mon App Replit, Calculateur Pro…"
                   className="w-full rounded-xl border border-white/10 bg-slate-900/90 px-4 py-2.5 text-sm text-white placeholder-slate-500 outline-none transition focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/25"
                 />
@@ -654,7 +716,10 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                   {customIconUrl && (
                     <button
                       type="button"
-                      onClick={() => setCustomIconUrl(undefined)}
+                      onClick={() => {
+                        setCustomIconUrl(undefined);
+                        setUserEditedIcon(true);
+                      }}
                       className="text-xs text-slate-400 underline hover:text-slate-200"
                     >
                       Utiliser une icône prédéfinie
@@ -693,6 +758,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                             type="button"
                             onClick={() => {
                               setCustomIconUrl(undefined);
+                              setUserEditedIcon(true);
                               setSelectedPresetIdx(idx);
                             }}
                             title={preset.label}

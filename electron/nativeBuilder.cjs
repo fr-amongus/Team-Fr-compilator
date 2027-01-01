@@ -597,11 +597,18 @@ function proxyRequest(req, res) {
         c.replace(/;\\s*Domain=[^;]+/gi, '').replace(/;\\s*Secure/gi, '').replace(/;\\s*SameSite=None/gi, '; SameSite=Lax')
       );
     }
+    resHeaders['access-control-allow-origin'] = req.headers.origin || '*';
+    resHeaders['access-control-allow-credentials'] = 'true';
     res.writeHead(proxyRes.statusCode || 200, resHeaders);
     proxyRes.pipe(res);
   });
+  req.on('error', (err) => {
+    if (!proxyReq.destroyed) proxyReq.destroy(err);
+  });
   proxyReq.on('error', (err) => {
-    res.writeHead(502, { 'Content-Type': 'application/json' });
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json' });
+    }
     res.end(JSON.stringify({ error: err.message }));
   });
   req.pipe(proxyReq);
@@ -621,6 +628,16 @@ function startServer() {
         }
 
         if (shouldProxy(pathname)) {
+          if (req.method === 'OPTIONS') {
+            res.writeHead(204, {
+              'Access-Control-Allow-Origin': req.headers.origin || '*',
+              'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
+              'Access-Control-Allow-Headers': req.headers['access-control-request-headers'] || 'Content-Type, Authorization',
+              'Access-Control-Allow-Credentials': 'true',
+            });
+            res.end();
+            return;
+          }
           if (API_BASE_URL) {
             proxyRequest(req, res);
           } else {
@@ -720,6 +737,250 @@ function linkOrCopyNodeModules(targetProjectDir, sourceNodeModulesDir) {
   }
 }
 
+function fetchRemoteBuffer(url, depth = 0) {
+  return new Promise((resolve, reject) => {
+    if (depth > 6) {
+      reject(new Error(`Trop de redirections : ${url}`));
+      return;
+    }
+    const client = url.startsWith('https:') ? https : http;
+    const req = client.get(
+      url,
+      {
+        timeout: 12000,
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: '*/*',
+        },
+      },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          const nextUrl = new URL(res.headers.location, url).href;
+          res.resume();
+          fetchRemoteBuffer(nextUrl, depth + 1).then(resolve, reject);
+          return;
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode} pour ${url}`));
+          return;
+        }
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ buffer: Buffer.concat(chunks), finalUrl: url, contentType: String(res.headers['content-type'] || '') }));
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`Timeout pour ${url}`));
+    });
+    req.on('error', reject);
+  });
+}
+
+function collectWebFiles(dir, predicate, out = []) {
+  for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, item.name);
+    if (item.isDirectory()) {
+      if (item.name === 'tfc-vendor') continue;
+      collectWebFiles(full, predicate, out);
+    } else if (item.isFile() && predicate(full)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+async function bundleOfflineEsmShDeps(webDir, onLog = () => {}) {
+  const htmlFiles = collectWebFiles(webDir, (p) => /\.html?$/i.test(p));
+  if (htmlFiles.length === 0) return;
+
+  const jsFiles = collectWebFiles(webDir, (p) => /\.(js|mjs)$/i.test(p));
+  const localJsCombined = jsFiles.map((f) => fs.readFileSync(f, 'utf-8')).join('\n');
+
+  const esmDir = path.join(webDir, 'tfc-vendor', 'esm');
+  const urlToLocalFile = new Map();
+  const pendingUrls = new Map();
+  let seq = 0;
+
+  const isCacheableEsmUrl = (u) => u.startsWith('https://esm.sh/');
+
+  const cacheModuleRecursive = async (rawUrl) => {
+    if (urlToLocalFile.has(rawUrl)) return urlToLocalFile.get(rawUrl);
+    if (pendingUrls.has(rawUrl)) return pendingUrls.get(rawUrl);
+    if (seq >= 300) throw new Error('Limite de cache offline atteinte (300 modules).');
+
+    const promise = (async () => {
+      const { buffer, finalUrl, contentType } = await fetchRemoteBuffer(rawUrl);
+      if (urlToLocalFile.has(rawUrl)) return urlToLocalFile.get(rawUrl);
+
+      const isCss = contentType.includes('text/css') || /\.css(\?|$)/i.test(finalUrl);
+      const fileName = `m${seq++}${isCss ? '.css' : '.mjs'}`;
+      urlToLocalFile.set(rawUrl, fileName);
+      if (finalUrl !== rawUrl && !urlToLocalFile.has(finalUrl)) {
+        urlToLocalFile.set(finalUrl, fileName);
+      }
+
+      fs.mkdirSync(esmDir, { recursive: true });
+      if (isCss) {
+        fs.writeFileSync(path.join(esmDir, fileName), buffer);
+        return fileName;
+      }
+
+      let code = buffer.toString('utf-8').replace(/\/\/# sourceMappingURL=.*$/gm, '');
+      const specRefs = [];
+      const collectSpec = (spec) => {
+        if (
+          spec.startsWith('/') ||
+          spec.startsWith('./') ||
+          spec.startsWith('../') ||
+          spec.startsWith('https://esm.sh/')
+        ) {
+          specRefs.push(spec);
+        }
+      };
+
+      const esmFromRegex = /((?:import|export)\s+[\s\S]*?\sfrom\s*["'])([^"']+)(["'])/g;
+      const esmSideRegex = /(import\s*["'])([^"']+)(["'])/g;
+      const dynImportRegex = /(import\s*\(\s*["'])([^"']+)(["']\s*\))/g;
+
+      let m;
+      while ((m = esmFromRegex.exec(code)) !== null) collectSpec(m[2]);
+      while ((m = esmSideRegex.exec(code)) !== null) collectSpec(m[2]);
+      while ((m = dynImportRegex.exec(code)) !== null) collectSpec(m[2]);
+
+      const resolvedChildMap = new Map();
+      for (const spec of new Set(specRefs)) {
+        try {
+          const absUrl = new URL(spec, finalUrl).href;
+          if (!isCacheableEsmUrl(absUrl)) continue;
+          const childFile = await cacheModuleRecursive(absUrl);
+          resolvedChildMap.set(spec, `./${childFile}`);
+        } catch {
+          // Leave fallback external URL if single child fails
+        }
+      }
+
+      const replaceSpec = (full, prefix, spec, suffix) => {
+        const local = resolvedChildMap.get(spec);
+        return local ? `${prefix}${local}${suffix}` : full;
+      };
+      code = code
+        .replace(esmFromRegex, replaceSpec)
+        .replace(esmSideRegex, replaceSpec)
+        .replace(dynImportRegex, replaceSpec);
+
+      fs.writeFileSync(path.join(esmDir, fileName), code, 'utf-8');
+      return fileName;
+    })();
+
+    pendingUrls.set(rawUrl, promise);
+    try {
+      return await promise;
+    } finally {
+      pendingUrls.delete(rawUrl);
+    }
+  };
+
+  let tailwindCached = false;
+  let cachedImportCount = 0;
+
+  for (const htmlPath of htmlFiles) {
+    let html = fs.readFileSync(htmlPath, 'utf-8');
+    let changed = false;
+    const relDir = path.dirname(path.relative(webDir, htmlPath)).replace(/\\/g, '/');
+    const depth = relDir === '.' || relDir === '' ? 0 : relDir.split('/').length;
+    const toRootPrefix = depth > 0 ? '../'.repeat(depth) : './';
+
+    // 1. Cache <script type="importmap">
+    const importMapRegex = /<script\b[^>]*type=["']importmap["'][^>]*>([\s\S]*?)<\/script>/gi;
+    const matches = Array.from(html.matchAll(importMapRegex));
+    for (const match of matches) {
+      try {
+        const parsed = JSON.parse(match[1]);
+        if (!parsed || typeof parsed.imports !== 'object') continue;
+        const nextImports = { ...parsed.imports };
+
+        // Also resolve statically used subpaths matching trailing-slash prefix mappings
+        for (const [key, val] of Object.entries(parsed.imports)) {
+          if (key.endsWith('/') && typeof val === 'string' && isCacheableEsmUrl(val)) {
+            const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const subRegex = new RegExp(`["'](${escaped}[a-zA-Z0-9_./-]+)["']`, 'g');
+            let subMatch;
+            while ((subMatch = subRegex.exec(localJsCombined)) !== null) {
+              const fullPkg = subMatch[1];
+              if (!nextImports[fullPkg]) {
+                nextImports[fullPkg] = val + fullPkg.slice(key.length);
+              }
+            }
+          }
+        }
+
+        for (const [pkgKey, targetUrl] of Object.entries(nextImports)) {
+          if (pkgKey.endsWith('/') || typeof targetUrl !== 'string' || !isCacheableEsmUrl(targetUrl)) {
+            continue;
+          }
+          try {
+            const localFile = await cacheModuleRecursive(targetUrl);
+            nextImports[pkgKey] = `${toRootPrefix}tfc-vendor/esm/${localFile}`;
+            cachedImportCount++;
+          } catch (err) {
+            onLog(`Avertissement cache offline (${pkgKey}) : ${err.message}`);
+          }
+        }
+
+        const rebuiltTag = `<script type="importmap">${JSON.stringify({ imports: nextImports })}</script>`;
+        html = html.replace(match[0], rebuiltTag);
+        changed = true;
+      } catch {
+        // Ignore malformed importmap
+      }
+    }
+
+    // 2. Cache esm.sh external CSS stylesheets
+    const cssRegex = /<link\b[^>]*href=["'](https:\/\/esm\.sh\/[^"']+)["'][^>]*>/gi;
+    for (const m of Array.from(html.matchAll(cssRegex))) {
+      try {
+        const localFile = await cacheModuleRecursive(m[1]);
+        html = html.replace(m[1], `${toRootPrefix}tfc-vendor/esm/${localFile}`);
+        changed = true;
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    // 3. Cache Tailwind browser runtime if referenced
+    const twUrl = 'https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4';
+    if (html.includes(twUrl)) {
+      const twDest = path.join(webDir, 'tfc-vendor', 'tailwind-browser.js');
+      if (!tailwindCached) {
+        try {
+          const { buffer } = await fetchRemoteBuffer(twUrl);
+          fs.mkdirSync(path.dirname(twDest), { recursive: true });
+          fs.writeFileSync(twDest, buffer);
+          tailwindCached = true;
+        } catch (err) {
+          onLog(`Avertissement cache Tailwind offline : ${err.message}`);
+        }
+      }
+      if (tailwindCached && fs.existsSync(twDest)) {
+        html = html.split(twUrl).join(`${toRootPrefix}tfc-vendor/tailwind-browser.js`);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      fs.writeFileSync(htmlPath, html, 'utf-8');
+    }
+  }
+
+  if (urlToLocalFile.size > 0 || tailwindCached) {
+    onLog(
+      `Cache hors ligne prêt : ${urlToLocalFile.size} module(s) esm.sh${tailwindCached ? ' + Tailwind' : ''} embarqué(s) (${cachedImportCount} entrée(s) importmap).`
+    );
+  }
+}
+
 async function prepareIconIco(appMeta, destIcoPath, projectRoot, toolRoot) {
   const dataUrl = String(appMeta.iconDataUrl || '');
   if (dataUrl.startsWith('data:image/png;base64,')) {
@@ -775,6 +1036,10 @@ async function buildExe({ appMeta, files, configScriptText, projectRoot, onLog =
   }
   if (configScriptText) {
     fs.writeFileSync(path.join(stageDir, 'app-files', 'tfc-config.js'), configScriptText, 'utf-8');
+  }
+
+  if (!appMeta.externalUrl) {
+    await bundleOfflineEsmShDeps(path.join(stageDir, 'app-files'), onLog);
   }
 
   fs.writeFileSync(
@@ -880,6 +1145,10 @@ async function buildApk({ appMeta, files, configScriptText, projectRoot, onLog =
     fs.writeFileSync(path.join(stageDir, 'www', 'tfc-config.js'), configScriptText, 'utf-8');
   }
 
+  if (!appMeta.externalUrl) {
+    await bundleOfflineEsmShDeps(path.join(stageDir, 'www'), onLog);
+  }
+
   fs.writeFileSync(
     path.join(stageDir, 'package.json'),
     JSON.stringify(
@@ -932,6 +1201,28 @@ async function buildApk({ appMeta, files, configScriptText, projectRoot, onLog =
   const addRes = await runCap(['add', 'android']);
   if (addRes.code !== 0) {
     throw new Error(`Échec cap add android : ${addRes.stderr || addRes.stdout}`);
+  }
+
+  // Apply custom PNG icon to Android mipmap folders if available
+  const iconDataUrl = String(appMeta.iconDataUrl || '');
+  if (iconDataUrl.startsWith('data:image/png;base64,')) {
+    try {
+      const pngBuf = Buffer.from(iconDataUrl.slice('data:image/png;base64,'.length), 'base64');
+      const resDir = path.join(stageDir, 'android', 'app', 'src', 'main', 'res');
+      for (const density of ['mipmap-mdpi', 'mipmap-hdpi', 'mipmap-xhdpi', 'mipmap-xxhdpi', 'mipmap-xxxhdpi']) {
+        const mipDir = path.join(resDir, density);
+        if (!fs.existsSync(mipDir)) continue;
+        for (const iconFile of ['ic_launcher.png', 'ic_launcher_round.png', 'ic_launcher_foreground.png']) {
+          const iconTarget = path.join(mipDir, iconFile);
+          if (fs.existsSync(iconTarget)) {
+            fs.writeFileSync(iconTarget, pngBuf);
+          }
+        }
+      }
+      onLog('Icône personnalisée appliquée au projet Android.');
+    } catch {
+      // Non-fatal: keep default Capacitor launcher icon
+    }
   }
 
   onLog('Synchronisation des fichiers web avec Android…');

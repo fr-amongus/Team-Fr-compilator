@@ -6,13 +6,14 @@ Compilateur, gestionnaire et lanceur d'applications locales et projets **Replit*
 
 - **Écran d'accueil moderne** : thème sombre, icônes `lucide-react`, liste des applications installées (nom, photo de profil/icône, badge source, lancement rapide).
 - **Ajout & Compilation Replit (`.zip` ou dossier)** :
-  - Détection automatique de `index.html`, `dist/`/`build/`, `client/index.html`, `.replit`, `package.json`.
-  - Compilation intégrée dans l'app via `esbuild-wasm` (TypeScript, TSX, JSX, CSS, Tailwind `@apply`/`@layer`, alias `@/`, `@shared/`, `~/`, suffixes `?raw`/`?url`).
+  - Détection automatique de `index.html`, `dist/`/`build/`, `client/index.html`, `.replit`, `package.json`, `tsconfig.json` (`paths`) et projets **multi-pages HTML** (`login.html`, `about.html`, etc.).
+  - Glisser-déposer direct de dossiers/archives `.zip` et **sauvegarde portable `.tfc-backup.zip`** (applications, métadonnées, icônes et Secrets).
+  - Compilation intégrée dans l'app via `esbuild-wasm` (TypeScript, TSX, JSX, CSS + `@import`/`url()`, Tailwind `@apply`/`@layer`, alias `@/`, `@shared/`, `~/`, `tsconfig.json`, suffixes `?raw`/`?url`).
   - Support des **Sites HTTPS** (encapsulation de projets Replit publiés dans une fenêtre dédiée).
-- **Splash screen (1,5 s) & Ouverture intégrée** : vérification des métadonnées JSON et des fichiers avant d'ouvrir l'application directement dans la fenêtre, avec console de diagnostic intégrée.
-- **Mise à jour instantanée (« Changer »)** : remplace les fichiers d'une application sans perdre son nom ni son icône.
+- **Splash screen (1,5 s), Diagnostic Réseau en direct & Mises à jour GitHub** : vérification des métadonnées JSON et des fichiers avant lancement, console JS + trace HTTP (`fetch`/`XHR` 401/404/503), et vue **Changelog / MAJ GitHub**.
+- **Mise à jour instantanée (« Changer »)** : remplace les fichiers d'une application sans perdre son nom ni son icône (et édition directe du nom/icône dans *Paramètres, Secrets & API*).
 - **Secrets & Proxy Backend `/api`** : détection automatique des variables `.env` / `import.meta.env` / `process.env` et reverse proxy local côté Windows pour conserver les API et la connexion.
-- **Compilateur natif `.EXE` & `.APK`** : vérification des outils locaux (dernières versions), installation automatique des dépendances manquantes et génération d'exécutables portables `.exe` (ou `.apk` via Capacitor + Android SDK).
+- **Compilateur natif `.EXE` & `.APK` + Cache Offline** : vérification des outils locaux (dernières versions), installation automatique, mise en cache hors ligne des modules `esm.sh` / Tailwind, et génération d'exécutables portables `.exe` ou `.apk`.
 - **Updater local instantané** : met à jour le cœur applicatif de `Team Fr Compilator.exe` en ~4 secondes (`npm run update:local`) sans recompiler tout Electron.
 
 ## Scripts utiles

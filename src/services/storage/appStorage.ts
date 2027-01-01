@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import type {
   CompileAnalysisResult,
   InstalledAppMetadata,
@@ -265,6 +265,7 @@ async function syncCapacitorFilesystem(
       path: `${CAP_BASE_DIR}/apps.json`,
       data: JSON.stringify(apps, null, 2),
       directory: Directory.Data,
+      encoding: Encoding.UTF8,
       recursive: true,
     });
 
@@ -359,6 +360,19 @@ export async function createInstalledApp(params: {
   return metadata;
 }
 
+export async function saveRestoredApp(
+  metadata: InstalledAppMetadata,
+  files: StoredFileEntry[]
+): Promise<InstalledAppMetadata> {
+  if (window.tfcElectron) {
+    return window.tfcElectron.saveApp(metadata, serializeFilesForIpc(files));
+  }
+  await idbPutAppAndFiles(metadata, files);
+  const allApps = await idbListApps();
+  await syncCapacitorFilesystem(allApps, metadata.id, files);
+  return metadata;
+}
+
 export async function replaceInstalledAppFiles(params: {
   existingApp: InstalledAppMetadata;
   originName: string;
@@ -409,17 +423,34 @@ export async function replaceInstalledAppFiles(params: {
 
 export async function updateAppRuntimeConfig(
   app: InstalledAppMetadata,
-  params: { apiBaseUrl?: string; envVars: Record<string, string> }
+  params: {
+    name?: string;
+    iconDataUrl?: string;
+    iconPreset?: { icon: PresetIconKey; gradient: string } | null;
+    apiBaseUrl?: string;
+    envVars: Record<string, string>;
+  }
 ): Promise<InstalledAppMetadata> {
   const cleanApi = normalizeApiBaseUrl(params.apiBaseUrl);
+  const cleanName = params.name?.trim();
   const cleanedEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(params.envVars)) {
     const key = k.trim();
     if (key) cleanedEnv[key] = v;
   }
 
+  const nextIconPreset =
+    params.iconPreset === null
+      ? undefined
+      : params.iconPreset !== undefined
+        ? params.iconPreset
+        : app.iconPreset;
+
   const updated: InstalledAppMetadata = {
     ...app,
+    ...(cleanName ? { name: cleanName } : {}),
+    ...(params.iconDataUrl ? { iconDataUrl: params.iconDataUrl } : {}),
+    iconPreset: nextIconPreset,
     apiBaseUrl: cleanApi || undefined,
     envVars: cleanedEnv,
     updatedAt: new Date().toISOString(),
@@ -439,23 +470,45 @@ export async function updateAppRuntimeConfig(
     );
   }
 
+  const configFileRecord: StoredFileRecord = {
+    key: `${updated.id}/tfc-config.js`,
+    appId: updated.id,
+    path: 'tfc-config.js',
+    mimeType: 'application/javascript; charset=utf-8',
+    size: configBuf.byteLength,
+    content: configBuf,
+  };
+
   const db = await openDb();
   await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([APPS_STORE, FILES_STORE], 'readwrite');
     tx.objectStore(APPS_STORE).put(updated);
-    tx.objectStore(FILES_STORE).put({
-      key: `${updated.id}/tfc-config.js`,
-      appId: updated.id,
-      path: 'tfc-config.js',
-      mimeType: 'application/javascript; charset=utf-8',
-      size: configBuf.byteLength,
-      content: configBuf,
-    } satisfies StoredFileRecord);
+    tx.objectStore(FILES_STORE).put(configFileRecord);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
   });
 
-  await idbListApps();
+  const allApps = await idbListApps();
+  if (Capacitor.isNativePlatform()) {
+    try {
+      await Filesystem.writeFile({
+        path: `${CAP_BASE_DIR}/apps.json`,
+        data: JSON.stringify(allApps, null, 2),
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      });
+      await Filesystem.writeFile({
+        path: `${CAP_BASE_DIR}/apps/${updated.id}/tfc-config.js`,
+        data: configJs,
+        directory: Directory.Data,
+        encoding: Encoding.UTF8,
+        recursive: true,
+      });
+    } catch {
+      // Ignore native sync failures
+    }
+  }
   return updated;
 }
 

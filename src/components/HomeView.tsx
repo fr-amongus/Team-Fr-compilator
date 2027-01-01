@@ -1,12 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
+  ArchiveRestore,
   Code2,
   Cpu,
+  Download,
   FileJson,
   FolderSync,
   HardDrive,
+  History,
   KeyRound,
   Laptop,
+  Loader2,
   Package,
   Play,
   Plus,
@@ -14,14 +18,24 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
+  UploadCloud,
 } from 'lucide-react';
-import type { InstalledAppMetadata, StorageEnvironmentInfo } from '../types/app';
+import type {
+  InstalledAppMetadata,
+  LoadedInputBundle,
+  StorageEnvironmentInfo,
+} from '../types/app';
+import { loadFromDataTransfer } from '../services/compiler/inputLoader';
 import { formatBytes, formatDateFr } from '../utils/iconHelpers';
 import { AppIcon } from './AppIcon';
+
+declare const __APP_VERSION__: string;
 
 interface HomeViewProps {
   apps: InstalledAppMetadata[];
   envInfo: StorageEnvironmentInfo | null;
+  bannerMessage?: { tone: 'success' | 'error'; text: string } | null;
+  onDismissBanner?: () => void;
   onNewApp: () => void;
   onLaunchApp: (app: InstalledAppMetadata) => void;
   onChangeFiles: (app: InstalledAppMetadata) => void;
@@ -29,6 +43,10 @@ interface HomeViewProps {
   onInspectJson: (app: InstalledAppMetadata) => void;
   onExportNative: (app: InstalledAppMetadata) => void;
   onOpenSettings: (app: InstalledAppMetadata) => void;
+  onDropBundle: (bundle: LoadedInputBundle) => void;
+  onExportBackup: (singleApp?: InstalledAppMetadata) => Promise<void>;
+  onImportBackupFile: (file: File) => Promise<void>;
+  onOpenChangelog: () => void;
 }
 
 function getSourceBadge(app: InstalledAppMetadata) {
@@ -50,6 +68,8 @@ function getSourceBadge(app: InstalledAppMetadata) {
 export const HomeView: React.FC<HomeViewProps> = ({
   apps,
   envInfo,
+  bannerMessage,
+  onDismissBanner,
   onNewApp,
   onLaunchApp,
   onChangeFiles,
@@ -57,9 +77,17 @@ export const HomeView: React.FC<HomeViewProps> = ({
   onInspectJson,
   onExportNative,
   onOpenSettings,
+  onDropBundle,
+  onExportBackup,
+  onImportBackupFile,
+  onOpenChangelog,
 }) => {
   const [query, setQuery] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement>(null);
+  const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
 
   const filteredApps = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -78,8 +106,81 @@ export const HomeView: React.FC<HomeViewProps> = ({
 
   const PlatformIcon = platformBadge.icon;
 
+  const handleDragOver = (e: React.DragEvent) => {
+    if (e.dataTransfer.types.includes('Files')) {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      if (!isDraggingOver) setIsDraggingOver(true);
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (e.currentTarget === e.target) {
+      setIsDraggingOver(false);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDraggingOver(false);
+    try {
+      const result = await loadFromDataTransfer(e.dataTransfer);
+      if (!result) return;
+      if (result.kind === 'backup') {
+        setBackupBusy(true);
+        try {
+          await onImportBackupFile(result.file);
+        } finally {
+          setBackupBusy(false);
+        }
+      } else {
+        onDropBundle(result.bundle);
+      }
+    } catch {
+      // Ignore invalid non-file drops
+    }
+  };
+
   return (
-    <div className="min-h-screen bg-[#090d16] text-slate-100">
+    <div
+      className="min-h-screen bg-[#090d16] text-slate-100"
+      onDragEnter={handleDragOver}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      <input
+        ref={backupInputRef}
+        type="file"
+        accept=".zip,.tfc-backup.zip,application/zip"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (!file) return;
+          setBackupBusy(true);
+          try {
+            await onImportBackupFile(file);
+          } finally {
+            setBackupBusy(false);
+          }
+        }}
+      />
+
+      {isDraggingOver && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-indigo-950/70 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-cyan-400 bg-[#0d1424]/95 px-10 py-8 text-center shadow-2xl">
+            <UploadCloud size={44} className="text-cyan-400" />
+            <p className="text-lg font-bold text-white">
+              Déposez un dossier, un .zip Replit ou une sauvegarde .tfc-backup.zip
+            </p>
+            <p className="text-xs text-slate-300">
+              L’import ou la restauration démarre automatiquement.
+            </p>
+          </div>
+        </div>
+      )}
+
       <div className="pointer-events-none fixed inset-0 overflow-hidden">
         <div className="absolute -left-24 -top-24 h-96 w-96 rounded-full bg-indigo-600/12 blur-[120px]" />
         <div className="absolute -right-24 top-1/3 h-80 w-80 rounded-full bg-cyan-500/10 blur-[120px]" />
@@ -101,6 +202,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <PlatformIcon size={12} className="text-cyan-400" />
                   {platformBadge.text}
                 </span>
+                <button
+                  type="button"
+                  onClick={onOpenChangelog}
+                  title="Voir les nouveautés et vérifier les mises à jour GitHub"
+                  className="inline-flex items-center gap-1 rounded-full border border-indigo-400/25 bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-200 transition hover:bg-indigo-500/25"
+                >
+                  <History size={11} />
+                  v{appVersion}
+                </button>
               </div>
               <p className="mt-0.5 text-xs text-slate-400 sm:text-sm">
                 Compilez, stockez et lancez vos applications locales &amp; projets Replit.
@@ -108,15 +218,73 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onNewApp}
-            className="hidden items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-cyan-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:brightness-110 active:scale-[0.98] sm:inline-flex"
-          >
-            <Plus size={18} />
-            Nouvelle application
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={backupBusy}
+              onClick={() => backupInputRef.current?.click()}
+              title="Importer une sauvegarde portable (.tfc-backup.zip)"
+              className="inline-flex items-center gap-1.5 rounded-2xl border border-white/10 bg-slate-800/80 px-3.5 py-2.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+            >
+              {backupBusy ? (
+                <Loader2 size={14} className="animate-spin text-cyan-400" />
+              ) : (
+                <ArchiveRestore size={14} className="text-cyan-400" />
+              )}
+              <span>Restaurer</span>
+            </button>
+
+            {apps.length > 0 && (
+              <button
+                type="button"
+                disabled={backupBusy}
+                onClick={async () => {
+                  setBackupBusy(true);
+                  try {
+                    await onExportBackup();
+                  } finally {
+                    setBackupBusy(false);
+                  }
+                }}
+                title="Exporter toutes les apps, icônes et Secrets en .tfc-backup.zip"
+                className="inline-flex items-center gap-1.5 rounded-2xl border border-white/10 bg-slate-800/80 px-3.5 py-2.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+              >
+                <Download size={14} className="text-emerald-400" />
+                <span>Sauvegarder</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onNewApp}
+              className="hidden items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-indigo-600 to-cyan-600 px-5 py-3 text-sm font-semibold text-white shadow-lg shadow-indigo-500/25 transition hover:brightness-110 active:scale-[0.98] sm:inline-flex"
+            >
+              <Plus size={18} />
+              Nouvelle application
+            </button>
+          </div>
         </header>
+
+        {bannerMessage && (
+          <div
+            className={`mt-4 flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs ${
+              bannerMessage.tone === 'success'
+                ? 'border-emerald-500/30 bg-emerald-950/35 text-emerald-200'
+                : 'border-rose-500/30 bg-rose-950/35 text-rose-200'
+            }`}
+          >
+            <span>{bannerMessage.text}</span>
+            {onDismissBanner && (
+              <button
+                type="button"
+                onClick={onDismissBanner}
+                className="rounded-lg px-2 py-1 text-[11px] opacity-80 hover:bg-white/10 hover:opacity-100"
+              >
+                Fermer
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Stats + Search */}
         <section className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -285,6 +453,15 @@ export const HomeView: React.FC<HomeViewProps> = ({
                           >
                             <FileJson size={13} />
                             JSON
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void onExportBackup(app)}
+                            title="Exporter cette application en sauvegarde .tfc-backup.zip"
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-400 transition hover:bg-white/5 hover:text-emerald-300"
+                          >
+                            <Download size={13} />
+                            Backup
                           </button>
                         </div>
 

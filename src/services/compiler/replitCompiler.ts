@@ -16,11 +16,20 @@ let esbuildInitPromise: Promise<void> | null = null;
 
 async function ensureEsbuild(): Promise<void> {
   if (!esbuildInitPromise) {
-    const wasmURL = new URL('./esbuild.wasm', window.location.href).href;
-    esbuildInitPromise = esbuild.initialize({
-      wasmURL,
-      worker: false,
-    });
+    const wasmURL = new URL('./esbuild.wasm', document.baseURI || window.location.href).href;
+    esbuildInitPromise = esbuild
+      .initialize({
+        wasmURL,
+        worker: false,
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('Cannot call "initialize" more than once')) {
+          return;
+        }
+        esbuildInitPromise = null;
+        throw err;
+      });
   }
   return esbuildInitPromise;
 }
@@ -71,6 +80,164 @@ interface PackageJsonShape {
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   scripts?: Record<string, string>;
+}
+
+interface TsPathAliasRule {
+  prefix: string;
+  suffix: string;
+  exact: boolean;
+  targets: string[];
+}
+
+function stripJsonCommentsAndTrailingCommas(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+
+    if (inLineComment) {
+      if (ch === '\n') {
+        inLineComment = false;
+        out += ch;
+      }
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inString) {
+      out += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    }
+    out += ch;
+  }
+
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+function parseTsConfigPaths(fileMap: Map<string, ArrayBuffer>): {
+  rules: TsPathAliasRule[];
+  detectedKeys: string[];
+} {
+  const candidates = [
+    'tsconfig.json',
+    'tsconfig.app.json',
+    'client/tsconfig.json',
+    'tsconfig.base.json',
+  ];
+  const rules: TsPathAliasRule[] = [];
+  const detectedKeys = new Set<string>();
+
+  for (const cfgPath of candidates) {
+    const buf = fileMap.get(cfgPath);
+    if (!buf) continue;
+    try {
+      const cleaned = stripJsonCommentsAndTrailingCommas(uint8ToString(buf));
+      const parsed = JSON.parse(cleaned) as {
+        compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> };
+      };
+      const opts = parsed?.compilerOptions;
+      if (!opts?.paths) continue;
+
+      const cfgDir = dirname(cfgPath);
+      const baseDir = opts.baseUrl
+        ? resolvePosixPath(cfgDir, opts.baseUrl)
+        : cfgDir;
+
+      for (const [pattern, targets] of Object.entries(opts.paths)) {
+        if (!Array.isArray(targets) || targets.length === 0) continue;
+        detectedKeys.add(pattern);
+        const starIdx = pattern.indexOf('*');
+        const resolvedTargets = targets.map((t) =>
+          resolvePosixPath(baseDir, t.replace(/^\.\//, ''))
+        );
+        if (starIdx === -1) {
+          rules.push({
+            prefix: pattern,
+            suffix: '',
+            exact: true,
+            targets: resolvedTargets,
+          });
+        } else {
+          rules.push({
+            prefix: pattern.slice(0, starIdx),
+            suffix: pattern.slice(starIdx + 1),
+            exact: false,
+            targets: resolvedTargets,
+          });
+        }
+      }
+    } catch {
+      // Ignore malformed tsconfig.json
+    }
+  }
+
+  rules.sort((a, b) => b.prefix.length - a.prefix.length);
+  return { rules, detectedKeys: Array.from(detectedKeys) };
+}
+
+function resolveTsAliasPath(
+  specifier: string,
+  rules: TsPathAliasRule[],
+  fileMap: Map<string, ArrayBuffer>
+): string | null {
+  for (const rule of rules) {
+    if (rule.exact) {
+      if (specifier !== rule.prefix) continue;
+      for (const target of rule.targets) {
+        const hit = resolveVirtualFile(target, fileMap);
+        if (hit) return hit;
+      }
+    } else if (
+      specifier.startsWith(rule.prefix) &&
+      specifier.endsWith(rule.suffix)
+    ) {
+      const wildcard = specifier.slice(
+        rule.prefix.length,
+        specifier.length - rule.suffix.length
+      );
+      for (const target of rule.targets) {
+        const starPos = target.indexOf('*');
+        const substituted =
+          starPos === -1
+            ? target
+            : target.slice(0, starPos) + wildcard + target.slice(starPos + 1);
+        const hit = resolveVirtualFile(substituted, fileMap);
+        if (hit) return hit;
+      }
+    }
+  }
+  return null;
 }
 
 function parsePackageJson(fileMap: Map<string, ArrayBuffer>): PackageJsonShape | null {
@@ -231,18 +398,110 @@ const DIAGNOSTIC_BRIDGE_SCRIPT = `<script data-tfc-bridge>
       + '</pre></div>';
     document.body && document.body.appendChild(box);
   }
-  function send(level, message, stack) {
+  function send(level, message, stack, extra) {
     var msgStr = String(message || '');
-    capturedErrors.push(msgStr + (stack ? '\\n' + String(stack) : ''));
+    var isNet = extra && extra.kind === 'network';
+    if (!isNet && capturedErrors.length < 50) {
+      capturedErrors.push(msgStr + (stack ? '\\n' + String(stack) : ''));
+    }
     try {
-      window.parent && window.parent.postMessage({
+      window.parent && window.parent.postMessage(Object.assign({
         source: 'tfc-app-runtime',
         level: level,
         message: msgStr,
         stack: stack ? String(stack) : ''
-      }, '*');
+      }, extra || {}), '*');
     } catch (_) {}
-    setTimeout(showOnScreenFallback, 1200);
+    if (!isNet) {
+      setTimeout(showOnScreenFallback, 1200);
+    }
+  }
+  function sanitizeNetUrl(raw) {
+    try {
+      var u = new URL(String(raw || ''), window.location.href);
+      return u.origin === window.location.origin ? (u.pathname + u.search) : u.href;
+    } catch (_) {
+      return String(raw || '');
+    }
+  }
+  if (typeof window.fetch === 'function') {
+    var origNetFetch = window.fetch.bind(window);
+    window.fetch = function(input, init) {
+      var start = Date.now();
+      var method = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+      var rawUrl = typeof input === 'string' ? input : (input && input.url) || '';
+      var reqUrl = sanitizeNetUrl(rawUrl);
+      return origNetFetch(input, init).then(function(res) {
+        if (!res.ok) {
+          var dur = Date.now() - start;
+          var level = res.status >= 500 || res.status === 0 ? 'error' : 'warn';
+          try {
+            res.clone().text().then(function(txt) {
+              var snippet = (txt || '').replace(/\\s+/g, ' ').slice(0, 180);
+              send(level, 'HTTP ' + res.status + ' ' + String(method).toUpperCase() + ' ' + reqUrl, snippet, {
+                kind: 'network',
+                method: String(method).toUpperCase(),
+                url: reqUrl,
+                status: res.status,
+                statusText: res.statusText || '',
+                durationMs: dur
+              });
+            }).catch(function() {
+              send(level, 'HTTP ' + res.status + ' ' + String(method).toUpperCase() + ' ' + reqUrl, '', {
+                kind: 'network',
+                method: String(method).toUpperCase(),
+                url: reqUrl,
+                status: res.status,
+                statusText: res.statusText || '',
+                durationMs: dur
+              });
+            });
+          } catch (_) {}
+        }
+        return res;
+      }, function(err) {
+        var dur = Date.now() - start;
+        send('error', 'NETWORK FAIL ' + String(method).toUpperCase() + ' ' + reqUrl + ' (' + (err && err.message ? err.message : 'Erreur réseau') + ')', '', {
+          kind: 'network',
+          method: String(method).toUpperCase(),
+          url: reqUrl,
+          status: 0,
+          statusText: 'Network Error',
+          durationMs: dur
+        });
+        throw err;
+      });
+    };
+  }
+  if (typeof window.XMLHttpRequest === 'function') {
+    var origXhrOpen = window.XMLHttpRequest.prototype.open;
+    var origXhrSend = window.XMLHttpRequest.prototype.send;
+    window.XMLHttpRequest.prototype.open = function(method, url) {
+      this.__tfcMethod = String(method || 'GET').toUpperCase();
+      this.__tfcUrl = sanitizeNetUrl(url);
+      return origXhrOpen.apply(this, arguments);
+    };
+    window.XMLHttpRequest.prototype.send = function() {
+      var xhr = this;
+      var started = Date.now();
+      xhr.addEventListener('loadend', function() {
+        var st = xhr.status || 0;
+        if (st >= 400 || st === 0) {
+          var dur = Date.now() - started;
+          var level = st >= 500 || st === 0 ? 'error' : 'warn';
+          var snippet = typeof xhr.responseText === 'string' ? xhr.responseText.replace(/\\s+/g, ' ').slice(0, 180) : '';
+          send(level, 'HTTP ' + st + ' ' + (xhr.__tfcMethod || 'GET') + ' ' + (xhr.__tfcUrl || ''), snippet, {
+            kind: 'network',
+            method: xhr.__tfcMethod || 'GET',
+            url: xhr.__tfcUrl || '',
+            status: st,
+            statusText: xhr.statusText || '',
+            durationMs: dur
+          });
+        }
+      });
+      return origXhrSend.apply(this, arguments);
+    };
   }
   window.addEventListener('error', function(e) {
     var msg = e.message || 'Erreur script';
@@ -268,7 +527,14 @@ const DIAGNOSTIC_BRIDGE_SCRIPT = `<script data-tfc-bridge>
 })();
 </script>`;
 
-function injectDiagnosticBridge(html: string): string {
+function adjustRelativeConfigPath(html: string, relHtmlPath: string): string {
+  const depth = normalizePath(relHtmlPath).split('/').length - 1;
+  if (depth <= 0) return html;
+  const prefix = '../'.repeat(depth);
+  return html.replace(/src=["']\.\/tfc-config\.js["']/gi, `src="${prefix}tfc-config.js"`);
+}
+
+function injectDiagnosticBridge(html: string, relHtmlPath = 'index.html'): string {
   let out = html;
   if (!out.includes('data-tfc-bridge')) {
     if (/<head[^>]*>/i.test(out)) {
@@ -277,7 +543,8 @@ function injectDiagnosticBridge(html: string): string {
       out = `${DIAGNOSTIC_BRIDGE_SCRIPT}\n${out}`;
     }
   }
-  return injectConfigScriptTag(out);
+  out = injectConfigScriptTag(out);
+  return adjustRelativeConfigPath(out, relHtmlPath);
 }
 
 interface DetectedScriptEntry {
@@ -417,11 +684,104 @@ function buildImportMap(
   return imports;
 }
 
+function resolveCssText(
+  cssText: string,
+  cssPath: string,
+  htmlDir: string,
+  fileMap: Map<string, ArrayBuffer>,
+  externalCssUrls: string[],
+  visited = new Set<string>()
+): string {
+  if (visited.has(cssPath)) return '';
+  visited.add(cssPath);
+  const cssDir = dirname(cssPath);
+
+  const inlinedImports = cssText.replace(
+    /@import\s+(?:url\(\s*["']?([^"')]+)["']?\s*\)|["']([^"']+)["'])\s*([^;]*);/gi,
+    (full, urlTarget: string | undefined, strTarget: string | undefined, media: string) => {
+      const target = (urlTarget || strTarget || '').trim();
+      if (!target) return full;
+      if (target.startsWith('http://') || target.startsWith('https://')) {
+        externalCssUrls.push(target);
+        return '';
+      }
+      if (!target.startsWith('.') && !target.startsWith('/')) {
+        if (target === 'tailwindcss' || target.startsWith('tailwindcss/')) return full;
+        externalCssUrls.push(`https://esm.sh/${target}`);
+        return '';
+      }
+      const candidate = target.startsWith('/')
+        ? htmlDir
+          ? resolvePosixPath(htmlDir, target.replace(/^\/+/, ''))
+          : normalizePath(target)
+        : resolvePosixPath(cssDir, target);
+      const importedBuf = fileMap.get(candidate) || fileMap.get(normalizePath(target));
+      if (!importedBuf) return '';
+      const resolvedChild = resolveCssText(
+        uint8ToString(importedBuf),
+        candidate,
+        htmlDir,
+        fileMap,
+        externalCssUrls,
+        visited
+      );
+      const cleanMedia = (media || '').trim();
+      return cleanMedia ? `@media ${cleanMedia} {\n${resolvedChild}\n}` : resolvedChild;
+    }
+  );
+
+  return inlinedImports.replace(/url\(\s*["']?([^"')]+)["']?\s*\)/gi, (full, rawRef: string) => {
+    const ref = rawRef.trim();
+    if (
+      !ref ||
+      ref.startsWith('data:') ||
+      ref.startsWith('http://') ||
+      ref.startsWith('https://') ||
+      ref.startsWith('#')
+    ) {
+      return full;
+    }
+    const cleanRef = ref.split('?')[0].split('#')[0];
+    const candidate = cleanRef.startsWith('/')
+      ? htmlDir
+        ? resolvePosixPath(htmlDir, cleanRef.replace(/^\/+/, ''))
+        : normalizePath(cleanRef)
+      : resolvePosixPath(cssDir, cleanRef);
+    const assetBuf = fileMap.get(candidate) || fileMap.get(normalizePath(cleanRef));
+    if (!assetBuf || assetBuf.byteLength > 2 * 1024 * 1024) {
+      return full;
+    }
+    const dataUrl = arrayBufferToDataUrl(assetBuf, getMimeType(candidate));
+    return `url("${dataUrl}")`;
+  });
+}
+
+function hasValidPrebuiltScripts(
+  html: string,
+  root: string,
+  fileMap: Map<string, ArrayBuffer>
+): boolean {
+  const scriptSrcMatches = Array.from(html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi));
+  const localSrcs = scriptSrcMatches
+    .map((m) => m[1].split('?')[0].split('#')[0])
+    .filter((src) => src && !src.startsWith('http://') && !src.startsWith('https://') && !src.startsWith('data:'));
+
+  if (localSrcs.length === 0) {
+    return /<script\b[^>]*>[\s\S]*?\S[\s\S]*?<\/script>/i.test(html);
+  }
+
+  return localSrcs.some((src) => {
+    const rel = src.replace(/^\/+/, '').replace(/^\.\//, '');
+    return fileMap.has(`${root}/${rel}`) || fileMap.has(normalizePath(src));
+  });
+}
+
 async function compileFrontendWithEsbuild(
   entryPath: string,
   htmlDir: string,
   fileMap: Map<string, ArrayBuffer>,
-  envKeys: string[]
+  envKeys: string[],
+  tsAliases: TsPathAliasRule[] = []
 ): Promise<{
   jsCode: string;
   cssCode: string;
@@ -455,6 +815,13 @@ async function compileFrontendWithEsbuild(
 
         const [cleanArgPath, queryPart] = args.path.split('?');
         const assetQuery = queryPart ? `?${queryPart}` : '';
+
+        if (tsAliases.length > 0) {
+          const fromTsConfig = resolveTsAliasPath(cleanArgPath, tsAliases, fileMap);
+          if (fromTsConfig) {
+            return { path: fromTsConfig + assetQuery, namespace: 'tfc-mem' };
+          }
+        }
 
         if (cleanArgPath.startsWith('@/') || cleanArgPath.startsWith('~/')) {
           const sub = cleanArgPath.slice(2);
@@ -541,7 +908,13 @@ async function compileFrontendWithEsbuild(
 
         const ext = realPath.split('.').pop()?.toLowerCase() ?? '';
         if (ext === 'css') {
-          const cssText = uint8ToString(buffer);
+          const cssText = resolveCssText(
+            uint8ToString(buffer),
+            realPath,
+            htmlDir,
+            fileMap,
+            externalCssUrls
+          );
           collectedCss.push(`/* ${realPath} */\n${cssText}`);
           return { contents: '', loader: 'js' };
         }
@@ -638,6 +1011,93 @@ function appendConfigFile(
   }
 }
 
+function pushUniqueFile(list: StoredFileEntry[], entry: StoredFileEntry): void {
+  const norm = normalizePath(entry.path);
+  const idx = list.findIndex((item) => normalizePath(item.path) === norm);
+  if (idx >= 0) {
+    list[idx] = { ...entry, path: norm };
+  } else {
+    list.push({ ...entry, path: norm });
+  }
+}
+
+function assembleCompiledHtml(params: {
+  sourceHtml: string;
+  relHtmlPath: string;
+  detectedScript: DetectedScriptEntry | null;
+  bundleJsRelPath: string;
+  bundleCssRelPath: string | null;
+  finalCss: string;
+  usesTailwind: boolean;
+  importMap: Record<string, string>;
+  externalCssUrls: string[];
+}): string {
+  const depth = normalizePath(params.relHtmlPath).split('/').length - 1;
+  const relPrefix = depth > 0 ? '../'.repeat(depth) : './';
+  const htmlWithoutEntry = params.detectedScript
+    ? params.sourceHtml.replace(params.detectedScript.rawTag, '')
+    : params.sourceHtml.replace(
+        /<script\b[^>]*src=["'][^"']*\.(tsx|ts|jsx)[^"']*["'][^>]*>[\s\S]*?<\/script>/gi,
+        ''
+      );
+  let outHtml = normalizeHtmlRootPaths(htmlWithoutEntry);
+
+  const headStartInjections: string[] = [];
+  if (Object.keys(params.importMap).length > 0) {
+    headStartInjections.push(
+      `<script type="importmap">${JSON.stringify({ imports: params.importMap })}</script>`
+    );
+  }
+
+  const headEndInjections: string[] = [];
+  if (params.usesTailwind) {
+    headEndInjections.push(
+      `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>`
+    );
+  }
+  for (const cssUrl of params.externalCssUrls) {
+    headEndInjections.push(`<link rel="stylesheet" href="${cssUrl}" />`);
+  }
+  if (params.finalCss.trim().length > 0) {
+    if (params.usesTailwind && /@(apply|theme|layer)\b/.test(params.finalCss)) {
+      headEndInjections.push(
+        `<style type="text/tailwindcss">\n${params.finalCss.replace(/<\/style>/gi, '<\\/style>')}\n</style>`
+      );
+    } else if (params.bundleCssRelPath) {
+      headEndInjections.push(`<link rel="stylesheet" href="${relPrefix}${params.bundleCssRelPath}" />`);
+    }
+  }
+
+  if (headStartInjections.length > 0) {
+    if (/<head[^>]*>/i.test(outHtml)) {
+      outHtml = outHtml.replace(
+        /<head[^>]*>/i,
+        (m) => `${m}\n${headStartInjections.join('\n')}`
+      );
+    } else {
+      outHtml = `${headStartInjections.join('\n')}\n${outHtml}`;
+    }
+  }
+
+  if (headEndInjections.length > 0) {
+    if (outHtml.includes('</head>')) {
+      outHtml = outHtml.replace('</head>', `${headEndInjections.join('\n')}\n</head>`);
+    } else {
+      outHtml = `${outHtml}\n${headEndInjections.join('\n')}`;
+    }
+  }
+
+  outHtml = injectDiagnosticBridge(outHtml, params.relHtmlPath);
+
+  const bodyTag = `<script type="module" src="${relPrefix}${params.bundleJsRelPath}"></script>`;
+  if (outHtml.includes('</body>')) {
+    outHtml = outHtml.replace('</body>', `${bodyTag}\n</body>`);
+  } else {
+    outHtml = `${outHtml}\n${bodyTag}`;
+  }
+  return outHtml;
+}
+
 export async function analyzeAndCompileBundle(
   bundle: LoadedInputBundle,
   options?: { apiBaseUrl?: string; envVars?: Record<string, string> }
@@ -673,6 +1133,7 @@ export async function analyzeAndCompileBundle(
     bundle.inputKind === 'zip';
 
   const pkg = parsePackageJson(fileMap);
+  const tsConfig = parseTsConfigPaths(fileMap);
   const allDeps: Record<string, string> = {
     ...(pkg?.dependencies ?? {}),
     ...(pkg?.devDependencies ?? {}),
@@ -704,6 +1165,12 @@ export async function analyzeAndCompileBundle(
     compilerNotes.push('Configuration Replit (.replit / replit.nix) détectée.');
   }
 
+  if (tsConfig.detectedKeys.length > 0) {
+    compilerNotes.push(
+      `Alias tsconfig.json détectés : ${tsConfig.detectedKeys.slice(0, 4).join(', ')}${tsConfig.detectedKeys.length > 4 ? '…' : ''}.`
+    );
+  }
+
   if (detectedEnvKeys.length > 0) {
     compilerNotes.push(
       `${detectedEnvKeys.length} variable(s) Secrets/.env détectée(s) : ${detectedEnvKeys.slice(0, 4).join(', ')}${detectedEnvKeys.length > 4 ? '…' : ''}.`
@@ -717,7 +1184,10 @@ export async function analyzeAndCompileBundle(
     if (fileMap.has(candidate)) {
       const html = uint8ToString(fileMap.get(candidate)!);
       const uncompiledScript = findEntryScriptInHtml(html, root, fileMap);
-      if (!uncompiledScript || !/\.(tsx|ts|jsx)$/i.test(uncompiledScript.resolvedPath)) {
+      const validPrebuilt =
+        (!uncompiledScript || !/\.(tsx|ts|jsx)$/i.test(uncompiledScript.resolvedPath)) &&
+        hasValidPrebuiltScripts(html, root, fileMap);
+      if (validPrebuilt) {
         if ((hasPythonBackend || hasNodeServer || usesApiRoutes) && !options?.apiBaseUrl) {
           warnings.push(
             'Ce projet appelle un backend ou des API (/api/*). Renseignez « URL du serveur Backend / Proxy » ci-dessous (ex. votre URL Replit publiée) pour garder la météo, les infos ou la connexion.'
@@ -728,13 +1198,12 @@ export async function analyzeAndCompileBundle(
         for (const [p, buf] of fileMap.entries()) {
           if (!p.startsWith(prefix)) continue;
           const rel = p.slice(prefix.length);
-          const content =
-            rel === 'index.html'
-              ? stringToArrayBuffer(
-                  injectDiagnosticBridge(normalizeHtmlRootPaths(uint8ToString(buf)))
-                )
-              : buf;
-          outputFiles.push({
+          const content = rel.toLowerCase().endsWith('.html')
+            ? stringToArrayBuffer(
+                injectDiagnosticBridge(normalizeHtmlRootPaths(uint8ToString(buf)), rel)
+              )
+            : buf;
+          pushUniqueFile(outputFiles, {
             path: rel,
             mimeType: getMimeType(rel),
             size: content.byteLength,
@@ -838,7 +1307,8 @@ export async function analyzeAndCompileBundle(
         scriptEntry,
         htmlDir,
         fileMap,
-        allEnvKeys
+        allEnvKeys,
+        tsConfig.rules
       );
 
       const usesTailwind =
@@ -870,81 +1340,31 @@ export async function analyzeAndCompileBundle(
         );
       }
 
-      const htmlWithoutEntry = detectedScript
-        ? rawHtml.replace(detectedScript.rawTag, '')
-        : rawHtml.replace(
-            /<script\b[^>]*src=["'][^"']*\.(tsx|ts|jsx)[^"']*["'][^>]*>[\s\S]*?<\/script>/gi,
-            ''
-          );
-      let outHtml = normalizeHtmlRootPaths(htmlWithoutEntry);
-
-      const headStartInjections: string[] = [];
-      if (hasExternals) {
-        headStartInjections.push(
-          `<script type="importmap">${JSON.stringify({ imports: importMap })}</script>`
-        );
-      }
-
-      const headEndInjections: string[] = [];
-      if (usesTailwind) {
-        headEndInjections.push(
-          `<script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>`
-        );
-      }
-      for (const cssUrl of compiled.externalCssUrls) {
-        headEndInjections.push(`<link rel="stylesheet" href="${cssUrl}" />`);
-      }
-      if (finalCss.trim().length > 0) {
-        if (usesTailwind && /@(apply|theme|layer)\b/.test(finalCss)) {
-          headEndInjections.push(
-            `<style type="text/tailwindcss">\n${finalCss.replace(/<\/style>/gi, '<\\/style>')}\n</style>`
-          );
-        } else {
-          headEndInjections.push(`<link rel="stylesheet" href="./tfc-bundle.css" />`);
-        }
-      }
-
-      // Inject importmap at the VERY TOP of <head> so no module script precedes it
-      if (headStartInjections.length > 0) {
-        if (/<head[^>]*>/i.test(outHtml)) {
-          outHtml = outHtml.replace(
-            /<head[^>]*>/i,
-            (m) => `${m}\n${headStartInjections.join('\n')}`
-          );
-        } else {
-          outHtml = `${headStartInjections.join('\n')}\n${outHtml}`;
-        }
-      }
-
-      if (headEndInjections.length > 0) {
-        if (outHtml.includes('</head>')) {
-          outHtml = outHtml.replace('</head>', `${headEndInjections.join('\n')}\n</head>`);
-        } else {
-          outHtml = `${outHtml}\n${headEndInjections.join('\n')}`;
-        }
-      }
-
-      outHtml = injectDiagnosticBridge(outHtml);
-
-      const bodyTag = `<script type="module" src="./tfc-bundle.js"></script>`;
-      if (outHtml.includes('</body>')) {
-        outHtml = outHtml.replace('</body>', `${bodyTag}\n</body>`);
-      } else {
-        outHtml = `${outHtml}\n${bodyTag}`;
-      }
+      const hasMainCss = finalCss.trim().length > 0;
+      const outHtml = assembleCompiledHtml({
+        sourceHtml: rawHtml,
+        relHtmlPath: 'index.html',
+        detectedScript,
+        bundleJsRelPath: 'tfc-bundle.js',
+        bundleCssRelPath: hasMainCss ? 'tfc-bundle.css' : null,
+        finalCss,
+        usesTailwind,
+        importMap,
+        externalCssUrls: compiled.externalCssUrls,
+      });
 
       const outputFiles: StoredFileEntry[] = [];
       const jsBuf = stringToArrayBuffer(compiled.jsCode);
-      outputFiles.push({
+      pushUniqueFile(outputFiles, {
         path: 'tfc-bundle.js',
         mimeType: 'application/javascript; charset=utf-8',
         size: jsBuf.byteLength,
         content: jsBuf,
       });
 
-      if (finalCss.trim().length > 0) {
+      if (hasMainCss) {
         const cssBuf = stringToArrayBuffer(finalCss);
-        outputFiles.push({
+        pushUniqueFile(outputFiles, {
           path: 'tfc-bundle.css',
           mimeType: 'text/css; charset=utf-8',
           size: cssBuf.byteLength,
@@ -953,7 +1373,7 @@ export async function analyzeAndCompileBundle(
       }
 
       const htmlBuf = stringToArrayBuffer(outHtml);
-      outputFiles.push({
+      pushUniqueFile(outputFiles, {
         path: 'index.html',
         mimeType: 'text/html; charset=utf-8',
         size: htmlBuf.byteLength,
@@ -962,24 +1382,107 @@ export async function analyzeAndCompileBundle(
 
       const publicPrefixes = ['public/', htmlDir ? `${htmlDir}/public/` : ''].filter(Boolean);
       const htmlDirPrefix = htmlDir ? `${htmlDir}/` : '';
+      let extraHtmlCount = 0;
+
       for (const [p, buf] of fileMap.entries()) {
         const matchingPub = publicPrefixes.find((pref) => p.startsWith(pref) && p !== `${pref}index.html`);
         if (matchingPub) {
           const rel = p.slice(matchingPub.length);
-          outputFiles.push({
+          const content = rel.toLowerCase().endsWith('.html')
+            ? stringToArrayBuffer(
+                injectDiagnosticBridge(normalizeHtmlRootPaths(uint8ToString(buf)), rel)
+              )
+            : buf;
+          if (rel.toLowerCase().endsWith('.html')) extraHtmlCount++;
+          pushUniqueFile(outputFiles, {
             path: rel,
             mimeType: getMimeType(rel),
-            size: buf.byteLength,
-            content: buf,
+            size: content.byteLength,
+            content,
           });
         } else if (
           !p.endsWith('.ts') &&
           !p.endsWith('.tsx') &&
           !p.endsWith('.jsx') &&
           p !== entryHtmlPath &&
+          !prebuiltRoots.some((root) => p.startsWith(`${root}/`)) &&
           ((!p.startsWith('src/') && !p.startsWith('client/src/')) || p.endsWith('.css'))
         ) {
           const rel = htmlDirPrefix && p.startsWith(htmlDirPrefix) ? p.slice(htmlDirPrefix.length) : p;
+          if (rel.toLowerCase().endsWith('.html')) {
+            extraHtmlCount++;
+            const subHtmlDir = dirname(p);
+            const subHtmlText = uint8ToString(buf);
+            const subScript = findEntryScriptInHtml(subHtmlText, subHtmlDir, fileMap);
+            if (subScript && fileMap.has(subScript.resolvedPath)) {
+              const subCompiled = await compileFrontendWithEsbuild(
+                subScript.resolvedPath,
+                subHtmlDir,
+                fileMap,
+                allEnvKeys,
+                tsConfig.rules
+              );
+              const subTailwind =
+                usesTailwind ||
+                subCompiled.cssCode.includes('@import "tailwindcss"') ||
+                subCompiled.cssCode.includes('@tailwind ');
+              const subFinalCss = subTailwind
+                ? subCompiled.cssCode
+                    .replace(/@import\s+["']tailwindcss["'];?/g, '')
+                    .replace(/@tailwind\s+(base|components|utilities);?/g, '')
+                : subCompiled.cssCode;
+              const pageSlug = rel.replace(/\.html$/i, '').replace(/[^a-z0-9]+/gi, '-');
+              const subJsName = `tfc-page-${pageSlug}.js`;
+              const subCssName = subFinalCss.trim() ? `tfc-page-${pageSlug}.css` : null;
+              const subImportMap = buildImportMap(subCompiled.externalPackages, allDeps);
+              const assembledSub = assembleCompiledHtml({
+                sourceHtml: subHtmlText,
+                relHtmlPath: rel,
+                detectedScript: subScript,
+                bundleJsRelPath: subJsName,
+                bundleCssRelPath: subCssName,
+                finalCss: subFinalCss,
+                usesTailwind: subTailwind,
+                importMap: subImportMap,
+                externalCssUrls: subCompiled.externalCssUrls,
+              });
+              const subJsBuf = stringToArrayBuffer(subCompiled.jsCode);
+              pushUniqueFile(outputFiles, {
+                path: subJsName,
+                mimeType: 'application/javascript; charset=utf-8',
+                size: subJsBuf.byteLength,
+                content: subJsBuf,
+              });
+              if (subCssName) {
+                const subCssBuf = stringToArrayBuffer(subFinalCss);
+                pushUniqueFile(outputFiles, {
+                  path: subCssName,
+                  mimeType: 'text/css; charset=utf-8',
+                  size: subCssBuf.byteLength,
+                  content: subCssBuf,
+                });
+              }
+              const subHtmlBuf = stringToArrayBuffer(assembledSub);
+              pushUniqueFile(outputFiles, {
+                path: rel,
+                mimeType: 'text/html; charset=utf-8',
+                size: subHtmlBuf.byteLength,
+                content: subHtmlBuf,
+              });
+            } else {
+              const staticSubBuf = stringToArrayBuffer(
+                injectDiagnosticBridge(normalizeHtmlRootPaths(subHtmlText), rel)
+              );
+              pushUniqueFile(outputFiles, {
+                path: rel,
+                mimeType: 'text/html; charset=utf-8',
+                size: staticSubBuf.byteLength,
+                content: staticSubBuf,
+              });
+            }
+            continue;
+          }
+
           const processedBuf =
             rel.endsWith('.css') && usesTailwind
               ? stringToArrayBuffer(
@@ -989,13 +1492,19 @@ export async function analyzeAndCompileBundle(
                     .replace(/@apply\s+[^;]+;/g, '')
                 )
               : buf;
-          outputFiles.push({
+          pushUniqueFile(outputFiles, {
             path: rel,
             mimeType: getMimeType(rel),
             size: processedBuf.byteLength,
             content: processedBuf,
           });
         }
+      }
+
+      if (extraHtmlCount > 0) {
+        compilerNotes.push(
+          `${extraHtmlCount} page(s) HTML supplémentaire(s) préparée(s) (mode multi-pages).`
+        );
       }
 
       appendConfigFile(outputFiles, options?.apiBaseUrl, mergedEnvVars);
@@ -1045,15 +1554,16 @@ export async function analyzeAndCompileBundle(
     if (rootPrefix && p.startsWith(rootPrefix)) {
       rel = p.slice(rootPrefix.length);
     }
-    const content =
-      p === entryHtmlPath
-        ? stringToArrayBuffer(
-            injectDiagnosticBridge(normalizeHtmlRootPaths(uint8ToString(buf)))
-          )
-        : buf;
-    outputFiles.push({
-      path: p === entryHtmlPath ? 'index.html' : rel,
-      mimeType: getMimeType(rel),
+    const outPath = p === entryHtmlPath ? 'index.html' : rel;
+    const isHtml = outPath.toLowerCase().endsWith('.html');
+    const content = isHtml
+      ? stringToArrayBuffer(
+          injectDiagnosticBridge(normalizeHtmlRootPaths(uint8ToString(buf)), outPath)
+        )
+      : buf;
+    pushUniqueFile(outputFiles, {
+      path: outPath,
+      mimeType: getMimeType(outPath),
       size: content.byteLength,
       content,
     });

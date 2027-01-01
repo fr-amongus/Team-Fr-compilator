@@ -6,6 +6,9 @@ import path from 'path';
 import fs from 'fs';
 
 const require = createRequire(import.meta.url);
+const pkgJson = JSON.parse(
+  fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf-8')
+);
 
 function nativeBuilderMiddlewarePlugin(): Plugin {
   const attach = (middlewares: import('connect').Server) => {
@@ -133,8 +136,24 @@ function nativeBuilderMiddlewarePlugin(): Plugin {
 export default defineConfig({
   plugins: [react(), tailwindcss(), nativeBuilderMiddlewarePlugin()],
   base: './',
+  define: {
+    __APP_VERSION__: JSON.stringify(pkgJson.version || '1.2.0'),
+  },
   optimizeDeps: {
     exclude: ['esbuild-wasm'],
+  },
+  build: {
+    chunkSizeWarningLimit: 600,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom'],
+          'vendor-icons': ['lucide-react'],
+          'vendor-zip': ['jszip'],
+          'vendor-esbuild': ['esbuild-wasm'],
+        },
+      },
+    },
   },
   server: {
     port: 5173,

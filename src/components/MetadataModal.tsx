@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Check, Copy, FileJson, X } from 'lucide-react';
 import type { InstalledAppMetadata } from '../types/app';
 
@@ -9,6 +9,14 @@ interface MetadataModalProps {
 
 export const MetadataModal: React.FC<MetadataModalProps> = ({ app, onClose }) => {
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
 
   const displayJson = JSON.stringify(
     {

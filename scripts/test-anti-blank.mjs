@@ -195,6 +195,25 @@ async function createReactFullstackReplitZip() {
     )
   );
   zip.file(
+    'fullstack-replit/tsconfig.json',
+    JSON.stringify(
+      {
+        compilerOptions: {
+          baseUrl: '.',
+          paths: {
+            '@ui/*': ['./client/src/components/*'],
+          },
+        },
+      },
+      null,
+      2
+    )
+  );
+  zip.file(
+    'fullstack-replit/client/about.html',
+    `<!doctype html><html lang="fr"><head><meta charset="UTF-8" /><title>À propos</title></head><body style="background:#0f172a;color:#f8fafc;font-family:sans-serif;padding:24px"><h1 id="about-title">Page About Multi-HTML OK</h1><a href="./index.html">Retour</a></body></html>`
+  );
+  zip.file(
     'fullstack-replit/server/index.ts',
     `import express from 'express'; const app = express(); app.listen(5000);`
   );
@@ -234,7 +253,7 @@ export function Badge({ label }: { label: string }) {
   zip.file(
     'fullstack-replit/client/src/App.tsx',
     `import React, { useEffect, useState } from 'react';
-import { Badge } from '@/components/Badge';
+import { Badge } from '@ui/Badge';
 import rawNote from './note.txt?raw';
 
 export default function App() {
@@ -406,7 +425,7 @@ async function run() {
 
     // 2. Import and test App 1 (TS + /api/health)
     await page.getByRole('button', { name: /Nouvelle application/i }).first().click();
-    await page.locator('input[type="file"][accept*=".zip"]').setInputFiles(SAMPLE_ZIP_PATH);
+    await page.locator('input[type="file"][accept*="application/x-zip-compressed"]').setInputFiles(SAMPLE_ZIP_PATH);
     await page.getByText(/Prêt à enregistrer/i).waitFor({ timeout: 15000 });
     await page.getByRole('button', { name: /Enregistrer l’application/i }).click();
 
@@ -460,7 +479,7 @@ async function run() {
 
     // 3. Import and test App 2 (Real Replit Fullstack: client/index.html + TSX + @/ alias + lucide-react + Tailwind)
     await page.getByRole('button', { name: /Nouvelle application/i }).first().click();
-    await page.locator('input[type="file"][accept*=".zip"]').setInputFiles(REACT_ZIP_PATH);
+    await page.locator('input[type="file"][accept*="application/x-zip-compressed"]').setInputFiles(REACT_ZIP_PATH);
     await page.getByText(/Prêt à enregistrer/i).waitFor({ timeout: 20000 });
     await page.getByRole('button', { name: /Enregistrer l’application/i }).click();
 
@@ -513,6 +532,24 @@ async function run() {
     await page.getByText(/Java JDK \(17\+\)/i).waitFor({ timeout: 10000 });
     await page.getByText(/Android SDK/i).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: /Annuler/i }).click();
+
+    // 5. Verify Multi-page HTML (about.html) inside the running Chromium frame & Home Changelog/Backup controls
+    const aboutCheck = await frame.locator('body').evaluate(async () => {
+      const resp = await fetch('./about.html');
+      const text = await resp.text();
+      return { status: resp.status, ok: text.includes('Page About Multi-HTML OK') };
+    });
+    if (aboutCheck.status !== 200 || !aboutCheck.ok) {
+      failureReasons.push(
+        `Page multi-HTML about.html non servie correctement (${JSON.stringify(aboutCheck)}).`
+      );
+    }
+
+    await page.getByRole('button', { name: /Accueil/i }).click();
+    await page.getByRole('button', { name: /Sauvegarder/i }).waitFor({ timeout: 5000 });
+    await page.getByRole('button', { name: /^v\d+\.\d+\.\d+/i }).click();
+    await page.getByText(/Mises à jour GitHub & Changelog/i).waitFor({ timeout: 5000 });
+    await page.keyboard.press('Escape');
 
     const backendLogFile = path.join(testUserDataDir, 'tfc-backend.log');
     if (fs.existsSync(backendLogFile)) {

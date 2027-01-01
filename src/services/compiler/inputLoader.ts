@@ -165,3 +165,115 @@ export async function pickFolderWithDirectoryPicker(): Promise<LoadedInputBundle
     files: rawFiles,
   };
 }
+
+interface WebkitFileSystemEntry {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (success: (entries: WebkitFileSystemEntry[]) => void, error?: (err: unknown) => void) => void;
+  };
+}
+
+async function readAllDirectoryEntries(entry: WebkitFileSystemEntry): Promise<WebkitFileSystemEntry[]> {
+  if (!entry.createReader) return [];
+  const reader = entry.createReader();
+  const collected: WebkitFileSystemEntry[] = [];
+  while (true) {
+    const batch = await new Promise<WebkitFileSystemEntry[]>((resolve, reject) => {
+      reader.readEntries(resolve, reject);
+    });
+    if (batch.length === 0) break;
+    collected.push(...batch);
+  }
+  return collected;
+}
+
+export async function isBackupZipFile(file: File): Promise<boolean> {
+  if (/\.tfc-backup\.zip$/i.test(file.name)) return true;
+  if (!/\.zip$/i.test(file.name)) return false;
+  try {
+    const zip = await JSZip.loadAsync(await file.arrayBuffer());
+    return Boolean(zip.file('tfc-backup.json'));
+  } catch {
+    return false;
+  }
+}
+
+export async function loadFromDataTransfer(
+  dataTransfer: DataTransfer
+): Promise<{ kind: 'bundle'; bundle: LoadedInputBundle } | { kind: 'backup'; file: File } | null> {
+  const droppedFiles = Array.from(dataTransfer.files || []);
+  const items = Array.from(dataTransfer.items || []);
+
+  // Single ZIP or Backup ZIP
+  if (droppedFiles.length === 1 && /\.zip$/i.test(droppedFiles[0].name)) {
+    const file = droppedFiles[0];
+    if (await isBackupZipFile(file)) {
+      return { kind: 'backup', file };
+    }
+    return { kind: 'bundle', bundle: await loadFromZipFile(file) };
+  }
+
+  // Try directory traversal via webkitGetAsEntry for dropped folders
+  const entries: WebkitFileSystemEntry[] = items
+    .map(
+      (item) =>
+        (
+          item as unknown as {
+            webkitGetAsEntry?: () => WebkitFileSystemEntry | null;
+          }
+        ).webkitGetAsEntry?.() ?? null
+    )
+    .filter((e): e is WebkitFileSystemEntry => Boolean(e));
+
+  if (entries.length > 0 && entries.some((e) => e.isDirectory)) {
+    const rawFiles: RawInputFile[] = [];
+
+    const walk = async (entry: WebkitFileSystemEntry, prefix: string) => {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (shouldIgnorePath(rel)) return;
+      if (entry.isFile && entry.file) {
+        const file = await new Promise<File>((resolve, reject) => {
+          entry.file!(resolve, reject);
+        });
+        rawFiles.push({
+          path: normalizePath(rel),
+          size: file.size,
+          readArrayBuffer: () => file.arrayBuffer(),
+        });
+      } else if (entry.isDirectory) {
+        const children = await readAllDirectoryEntries(entry);
+        for (const child of children) {
+          await walk(child, rel);
+        }
+      }
+    };
+
+    for (const rootEntry of entries) {
+      await walk(rootEntry, '');
+    }
+
+    const { files, strippedRoot } = stripCommonRootFolder(rawFiles);
+    const originName =
+      strippedRoot || (entries.length === 1 ? entries[0].name : 'Dossier déposé');
+    return {
+      kind: 'bundle',
+      bundle: {
+        originName,
+        inputKind: 'folder',
+        files,
+      },
+    };
+  }
+
+  if (droppedFiles.length > 0) {
+    return {
+      kind: 'bundle',
+      bundle: loadFromFileList(droppedFiles),
+    };
+  }
+
+  return null;
+}

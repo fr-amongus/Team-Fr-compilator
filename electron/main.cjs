@@ -218,8 +218,14 @@ function proxyApiRequest(req, res, apiBaseUrl) {
     }
   );
 
+  req.on('error', (err) => {
+    if (!proxyReq.destroyed) proxyReq.destroy(err);
+  });
+
   proxyReq.on('error', (err) => {
-    res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+    if (!res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+    }
     res.end(JSON.stringify({ error: `Erreur proxy backend: ${err.message}` }));
   });
 
@@ -271,6 +277,16 @@ function startLocalAppServer() {
 
         // Server-side reverse proxy for /api/* when apiBaseUrl is configured
         if (shouldProxyRequest(pathname)) {
+          if (req.method === 'OPTIONS') {
+            res.writeHead(204, {
+              'Access-Control-Allow-Origin': req.headers.origin || '*',
+              'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,DELETE,OPTIONS',
+              'Access-Control-Allow-Headers': req.headers['access-control-request-headers'] || 'Content-Type, Authorization',
+              'Access-Control-Allow-Credentials': 'true',
+            });
+            res.end();
+            return;
+          }
           if (metadata.apiBaseUrl) {
             proxyApiRequest(req, res, metadata.apiBaseUrl);
           } else {

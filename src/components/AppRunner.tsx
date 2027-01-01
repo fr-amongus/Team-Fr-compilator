@@ -20,9 +20,14 @@ import { AppIcon } from './AppIcon';
 
 interface RuntimeLogEntry {
   id: number;
+  kind: 'runtime' | 'network';
   level: string;
   message: string;
   stack?: string;
+  method?: string;
+  url?: string;
+  status?: number;
+  durationMs?: number;
 }
 
 interface AppRunnerProps {
@@ -88,19 +93,39 @@ export const AppRunner: React.FC<AppRunnerProps> = ({
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const data = event.data as
-        | { source?: string; level?: string; message?: string; stack?: string }
+        | {
+            source?: string;
+            kind?: 'runtime' | 'network';
+            level?: string;
+            message?: string;
+            stack?: string;
+            method?: string;
+            url?: string;
+            status?: number;
+            durationMs?: number;
+          }
         | undefined;
       if (!data || data.source !== 'tfc-app-runtime' || !data.message) return;
+      const kind = data.kind === 'network' ? 'network' : 'runtime';
       setLogs((prev) => [
-        ...prev.slice(-49),
+        ...prev.slice(-79),
         {
           id: Date.now() + Math.random(),
+          kind,
           level: data.level || 'error',
           message: data.message!,
           stack: data.stack,
+          method: data.method,
+          url: data.url,
+          status: data.status,
+          durationMs: data.durationMs,
         },
       ]);
-      if (!consoleDismissed) {
+      // Only auto-open console on JS runtime crashes or severe 5xx/0 backend outages
+      if (
+        !consoleDismissed &&
+        (kind === 'runtime' || (data.status !== undefined && (data.status >= 500 || data.status === 0)))
+      ) {
         setShowConsole(true);
       }
     };
@@ -302,18 +327,30 @@ export const AppRunner: React.FC<AppRunnerProps> = ({
           </div>
         )}
 
-        {/* Runtime Diagnostic Drawer */}
+        {/* Runtime & Network Diagnostic Drawer */}
         {showConsole && (
-          <div className="absolute inset-x-0 bottom-0 z-20 flex max-h-64 flex-col border-t border-white/15 bg-[#0b1120]/95 backdrop-blur-md">
-            <div className="flex items-center justify-between border-b border-white/10 px-4 py-2">
+          <div className="absolute inset-x-0 bottom-0 z-20 flex max-h-72 flex-col border-t border-white/15 bg-[#0b1120]/95 backdrop-blur-md">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-slate-200">
                 <AlertTriangle
                   size={14}
                   className={logs.length > 0 ? 'text-rose-400' : 'text-emerald-400'}
                 />
-                Console d’exécution ({logs.length} erreur{logs.length > 1 ? 's' : ''})
+                <span>
+                  Diagnostic ({logs.filter((l) => l.kind === 'runtime').length} JS •{' '}
+                  {logs.filter((l) => l.kind === 'network').length} Réseau / API)
+                </span>
               </div>
               <div className="flex items-center gap-2">
+                {logs.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setLogs([])}
+                    className="rounded-lg border border-white/10 px-2.5 py-1 text-[11px] text-slate-300 hover:bg-white/10"
+                  >
+                    Vider
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onChangeFiles(app)}
@@ -338,22 +375,48 @@ export const AppRunner: React.FC<AppRunnerProps> = ({
             <div className="flex-1 space-y-2 overflow-y-auto p-3 font-mono text-xs">
               {logs.length === 0 ? (
                 <p className="text-slate-400">
-                  Aucune erreur JS détectée. Si une API (/api/*) ou une clé manque, ouvrez « Secrets &amp; API » dans la barre ci-dessus.
+                  Aucune erreur JS ni erreur HTTP (&ge; 400) détectée. Les appels <code className="text-slate-300">fetch</code> / <code className="text-slate-300">XHR</code> en échec apparaîtront ici en temps réel avec leur code statut et chemin exact.
                 </p>
               ) : (
-                logs.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="rounded-lg border border-rose-500/25 bg-rose-950/40 p-2.5 text-rose-200"
-                  >
-                    <div>{entry.message}</div>
-                    {entry.stack && (
-                      <pre className="mt-1 overflow-x-auto text-[10px] text-rose-300/75">
-                        {entry.stack}
-                      </pre>
-                    )}
-                  </div>
-                ))
+                logs.map((entry) => {
+                  const isNet = entry.kind === 'network';
+                  const isWarn = entry.level === 'warn';
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`rounded-lg border p-2.5 ${
+                        isNet && isWarn
+                          ? 'border-amber-500/30 bg-amber-950/35 text-amber-200'
+                          : 'border-rose-500/25 bg-rose-950/40 text-rose-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                              isNet
+                                ? isWarn
+                                  ? 'bg-amber-500/25 text-amber-200'
+                                  : 'bg-rose-500/30 text-rose-100'
+                                : 'bg-rose-500/25 text-rose-200'
+                            }`}
+                          >
+                            {isNet ? `HTTP ${entry.status ?? 'ERR'}` : 'JS'}
+                          </span>
+                          <span className="break-all">{entry.message}</span>
+                        </div>
+                        {typeof entry.durationMs === 'number' && (
+                          <span className="text-[10px] opacity-70">{entry.durationMs} ms</span>
+                        )}
+                      </div>
+                      {entry.stack && (
+                        <pre className="mt-1 overflow-x-auto whitespace-pre-wrap text-[10px] opacity-80">
+                          {entry.stack}
+                        </pre>
+                      )}
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>

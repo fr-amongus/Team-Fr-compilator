@@ -97,6 +97,15 @@ export const ExportNativeModal: React.FC<ExportNativeModalProps> = ({ app, onClo
     });
   }, []);
 
+  useEffect(() => {
+    const busyNow = exporting || installingTools;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busyNow) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [exporting, installingTools, onClose]);
+
   const handleInstallTools = async () => {
     setInstallingTools(true);
     setFatalError(null);

@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ClipboardPaste,
   Eye,
   EyeOff,
   Globe2,
+  ImagePlus,
   KeyRound,
   Loader2,
   Plus,
@@ -12,8 +13,13 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { InstalledAppMetadata } from '../types/app';
+import type { InstalledAppMetadata, PresetIconKey } from '../types/app';
 import { updateAppRuntimeConfig } from '../services/storage/appStorage';
+import {
+  fileToResizedIconDataUrl,
+  generatePresetIconDataUrl,
+  ICON_PRESETS,
+} from '../utils/iconHelpers';
 import { AppIcon } from './AppIcon';
 
 interface AppSettingsModalProps {
@@ -47,6 +53,16 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
   onClose,
   onSaved,
 }) => {
+  const iconInputRef = useRef<HTMLInputElement>(null);
+  const initialPresetIdx = Math.max(
+    0,
+    ICON_PRESETS.findIndex((p) => p.id === app.iconPreset?.icon)
+  );
+  const [appName, setAppName] = useState(app.name);
+  const [customIconUrl, setCustomIconUrl] = useState<string | undefined>(
+    app.iconPreset ? undefined : app.iconDataUrl
+  );
+  const [selectedPresetIdx, setSelectedPresetIdx] = useState<number>(initialPresetIdx);
   const [apiBaseUrl, setApiBaseUrl] = useState(app.apiBaseUrl ?? '');
   const [rows, setRows] = useState<EnvRow[]>(() => buildInitialRows(app));
   const [showValues, setShowValues] = useState(false);
@@ -54,6 +70,30 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
   const [rawDotEnv, setRawDotEnv] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const activePreset = ICON_PRESETS[selectedPresetIdx] ?? ICON_PRESETS[0];
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [saving, onClose]);
+
+  const handleIconFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    e.target.value = '';
+    try {
+      const dataUrl = await fileToResizedIconDataUrl(file);
+      setCustomIconUrl(dataUrl);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Impossible de charger cette image.'
+      );
+    }
+  };
 
   const handleAddRow = () => {
     setRows((prev) => [
@@ -100,6 +140,12 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
 
   const handleSave = async () => {
     setError(null);
+    const cleanName = appName.trim();
+    if (!cleanName) {
+      setError("Veuillez saisir un nom d'application valide.");
+      return;
+    }
+
     const cleanApi = apiBaseUrl.trim();
     if (cleanApi) {
       try {
@@ -123,9 +169,19 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
       if (k) envVars[k] = r.value;
     }
 
+    const nextIconDataUrl =
+      customIconUrl || generatePresetIconDataUrl(cleanName, activePreset);
+    const nextIconPreset: { icon: PresetIconKey; gradient: string } | null =
+      customIconUrl
+        ? null
+        : { icon: activePreset.id, gradient: activePreset.gradient };
+
     setSaving(true);
     try {
       const updated = await updateAppRuntimeConfig(app, {
+        name: cleanName,
+        iconDataUrl: nextIconDataUrl,
+        iconPreset: nextIconPreset,
         apiBaseUrl: cleanApi || undefined,
         envVars,
       });
@@ -151,10 +207,10 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
             </div>
             <div>
               <h2 className="text-base font-bold text-white sm:text-lg">
-                Secrets &amp; API Backend
+                Paramètres, Secrets &amp; API
               </h2>
               <p className="text-xs text-slate-400">
-                Activez la météo, les infos et les comptes pour vos projets Replit.
+                Modifiez le nom, l’icône, les clés Secrets ou le proxy backend sans toucher aux fichiers.
               </p>
             </div>
           </div>
@@ -168,19 +224,87 @@ export const AppSettingsModal: React.FC<AppSettingsModalProps> = ({
         </div>
 
         <div className="flex-1 space-y-5 overflow-y-auto px-5 py-5 sm:px-6">
-          {/* App summary */}
-          <div className="flex items-center gap-3 rounded-2xl border border-white/10 bg-slate-900/60 p-3.5">
-            <AppIcon
-              name={app.name}
-              iconDataUrl={app.iconDataUrl}
-              preset={app.iconPreset}
-              size="md"
+          {/* Identity: Name & Icon */}
+          <div className="space-y-3 rounded-2xl border border-white/10 bg-slate-900/60 p-4">
+            <input
+              ref={iconInputRef}
+              type="file"
+              accept="image/*"
+              className="hidden"
+              onChange={handleIconFileChange}
             />
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-white">{app.name}</p>
-              <p className="text-xs text-slate-400">
-                Appliqué instantanément sans perdre vos fichiers ni votre icône
-              </p>
+            <div className="flex flex-wrap items-center gap-3.5">
+              <AppIcon
+                name={appName || app.name}
+                iconDataUrl={customIconUrl}
+                preset={
+                  customIconUrl
+                    ? undefined
+                    : { icon: activePreset.id, gradient: activePreset.gradient }
+                }
+                size="lg"
+              />
+              <div className="min-w-0 flex-1 space-y-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-300">
+                    Nom de l’application
+                  </label>
+                  <input
+                    type="text"
+                    value={appName}
+                    onChange={(e) => setAppName(e.target.value)}
+                    placeholder="Nom de l'application"
+                    className="w-full rounded-xl border border-white/10 bg-[#080d18] px-3 py-2 text-sm font-medium text-white placeholder-slate-500 outline-none focus:border-indigo-500"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => iconInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-slate-800 px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    <ImagePlus size={13} className="text-cyan-400" />
+                    Changer la photo / icône
+                  </button>
+                  {customIconUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setCustomIconUrl(undefined)}
+                      className="text-[11px] text-slate-400 underline hover:text-slate-200"
+                    >
+                      Icône prédéfinie
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {ICON_PRESETS.map((preset, idx) => {
+                const isSelected = !customIconUrl && selectedPresetIdx === idx;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      setCustomIconUrl(undefined);
+                      setSelectedPresetIdx(idx);
+                    }}
+                    title={preset.label}
+                    className={`rounded-xl p-0.5 transition ${
+                      isSelected
+                        ? 'ring-2 ring-indigo-400 ring-offset-2 ring-offset-[#0d1424]'
+                        : 'opacity-70 hover:opacity-100'
+                    }`}
+                  >
+                    <AppIcon
+                      name={appName || app.name}
+                      preset={{ icon: preset.id, gradient: preset.gradient }}
+                      size="sm"
+                    />
+                  </button>
+                );
+              })}
             </div>
           </div>
 
