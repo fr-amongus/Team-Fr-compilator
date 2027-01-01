@@ -22,7 +22,8 @@ Compilateur, gestionnaire et lanceur d'applications locales et projets **Replit*
 npm install
 npm run dev              # Interface de développement
 npm run build            # Compilation TypeScript + Vite
+npm run build:delta      # Génère release/tfc-dist.zip + tfc-update.json (auto-updater Discord)
 npm run update:local     # Met à jour le bundle local de l'app Windows sans recompiler le .exe
-npm run electron:build   # Génère l'installeur Windows + test automatique anti-page-blanche
+npm run electron:build   # Génère l'installeur Windows + pack delta + test anti-page-blanche
 npm run test:anti-blank  # Lance le test Playwright anti-page-blanche sur le .exe final
 ```

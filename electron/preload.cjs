@@ -19,6 +19,14 @@ contextBridge.exposeInMainWorld('tfcElectron', {
   installMissingTools: (target) => ipcRenderer.invoke('tfc:installMissingTools', target),
   buildNativeTarget: (payload) => ipcRenderer.invoke('tfc:buildNativeTarget', payload),
   openExportItem: (targetPath) => ipcRenderer.invoke('tfc:openExportItem', targetPath),
+  getAppVersionInfo: () => ipcRenderer.invoke('tfc:getAppVersionInfo'),
+  runStartupUpdateCheck: (options) => ipcRenderer.invoke('tfc:runStartupUpdateCheck', options),
+  reloadFromDist: () => ipcRenderer.invoke('tfc:reloadFromDist'),
+  onUpdateStatus: (callback) => {
+    const handler = (_evt, status) => callback(status);
+    ipcRenderer.on('tfc:updateStatus', handler);
+    return () => ipcRenderer.removeListener('tfc:updateStatus', handler);
+  },
   onBuildLog: (callback) => {
     const handler = (_evt, line) => callback(line);
     ipcRenderer.on('tfc:buildLog', handler);

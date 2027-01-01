@@ -34,6 +34,7 @@ declare const __APP_VERSION__: string;
 interface HomeViewProps {
   apps: InstalledAppMetadata[];
   envInfo: StorageEnvironmentInfo | null;
+  appVersion?: string;
   bannerMessage?: { tone: 'success' | 'error'; text: string } | null;
   onDismissBanner?: () => void;
   onNewApp: () => void;
@@ -68,6 +69,7 @@ function getSourceBadge(app: InstalledAppMetadata) {
 export const HomeView: React.FC<HomeViewProps> = ({
   apps,
   envInfo,
+  appVersion: propAppVersion,
   bannerMessage,
   onDismissBanner,
   onNewApp,
@@ -87,7 +89,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const backupInputRef = useRef<HTMLInputElement>(null);
-  const appVersion = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
+  const appVersion =
+    propAppVersion || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.1');
 
   const filteredApps = useMemo(() => {
     const q = query.trim().toLowerCase();

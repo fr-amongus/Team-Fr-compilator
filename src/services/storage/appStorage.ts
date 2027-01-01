@@ -59,6 +59,28 @@ export interface NativeBuildResult {
   downloadUrl?: string;
 }
 
+export interface StartupUpdateStatus {
+  stage:
+    | 'checking'
+    | 'up-to-date'
+    | 'available'
+    | 'downloading'
+    | 'installing'
+    | 'ready-reload'
+    | 'core-required'
+    | 'offline'
+    | 'error';
+  currentVersion: string;
+  latestVersion?: string;
+  coreVersion?: string;
+  percent: number;
+  bytesReceived?: number;
+  totalBytes?: number;
+  downloadUrl?: string;
+  updated?: boolean;
+  message: string;
+}
+
 export interface ElectronBridge {
   platform: string;
   listApps: () => Promise<InstalledAppMetadata[]>;
@@ -90,6 +112,16 @@ export interface ElectronBridge {
     configScriptText: string;
   }) => Promise<NativeBuildResult>;
   openExportItem?: (targetPath: string) => Promise<void>;
+  getAppVersionInfo?: () => Promise<{
+    version: string;
+    coreVersion: string;
+    source: string;
+  }>;
+  runStartupUpdateCheck?: (options?: {
+    downloadIfAvailable?: boolean;
+  }) => Promise<StartupUpdateStatus>;
+  reloadFromDist?: () => Promise<void>;
+  onUpdateStatus?: (callback: (status: StartupUpdateStatus) => void) => () => void;
   onBuildLog?: (callback: (line: string) => void) => () => void;
 }
 

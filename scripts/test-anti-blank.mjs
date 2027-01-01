@@ -398,7 +398,12 @@ async function run() {
       }
     });
 
-    await page.waitForTimeout(800);
+    // Wait for Discord-style startup updater screen to finish and reveal HomeView
+    await page
+      .getByRole('button', { name: /Nouvelle application/i })
+      .first()
+      .waitFor({ state: 'visible', timeout: 12000 });
+    await page.waitForTimeout(400);
 
     // 1. Check main window home screen
     homeDomCheck = await page.evaluate(() => {

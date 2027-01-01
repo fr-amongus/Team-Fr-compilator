@@ -43,6 +43,16 @@ interface LocalChangelogEntry {
 
 const LOCAL_CHANGELOG: LocalChangelogEntry[] = [
   {
+    version: '1.2.1',
+    date: 'Janvier 2027',
+    title: 'Auto-Updater Discord au démarrage (Delta live-dist)',
+    highlights: [
+      'Écran de démarrage style Discord : vérifie les mises à jour au lancement, télécharge et installe le delta (~1 Mo) avec barre de progression, ou ouvre directement l’app si à jour / hors ligne.',
+      'Générateur de paquets delta (`tfc-dist.zip` + `tfc-update.json` SHA-256) intégré au build pour des mises à jour rapides sans réinstaller le `.exe`.',
+      'Bouton d’installation directe des mises à jour delta depuis la vue Changelog & GitHub.',
+    ],
+  },
+  {
     version: '1.2.0',
     date: 'Décembre 2026',
     title: 'Productivité, Multi-pages, Cache Offline & Diagnostic Réseau',
@@ -87,13 +97,19 @@ function compareSemver(a: string, b: string): number {
 }
 
 interface ChangelogModalProps {
+  currentVersion?: string;
   onClose: () => void;
 }
 
-export const ChangelogModal: React.FC<ChangelogModalProps> = ({ onClose }) => {
+export const ChangelogModal: React.FC<ChangelogModalProps> = ({
+  currentVersion: propVersion,
+  onClose,
+}) => {
   const currentVersion =
-    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.0';
+    propVersion || (typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.1');
   const [checking, setChecking] = useState(false);
+  const [installingDelta, setInstallingDelta] = useState(false);
+  const [deltaProgress, setDeltaProgress] = useState<string | null>(null);
   const [releases, setReleases] = useState<GithubReleaseInfo[]>([]);
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [hasChecked, setHasChecked] = useState(false);
@@ -139,9 +155,37 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({ onClose }) => {
   const hasNewerVersion = Boolean(
     latestRelease && compareSemver(latestRelease.tag_name, currentVersion) > 0
   );
+  const hasDeltaAsset = Boolean(
+    latestRelease?.assets?.some((a) => a.name === 'tfc-update.json')
+  );
   const installerAsset = latestRelease?.assets?.find((a) =>
     /\.exe$/i.test(a.name)
   );
+
+  const handleInstallDeltaNow = async () => {
+    if (!window.tfcElectron?.runStartupUpdateCheck) return;
+    setInstallingDelta(true);
+    setDeltaProgress('Préparation de la mise à jour…');
+    const unsub = window.tfcElectron.onUpdateStatus?.((st) => {
+      setDeltaProgress(`${st.message} (${st.percent}%)`);
+    });
+    try {
+      const res = await window.tfcElectron.runStartupUpdateCheck({
+        downloadIfAvailable: true,
+      });
+      if (res.stage === 'ready-reload' && window.tfcElectron.reloadFromDist) {
+        setDeltaProgress('Rechargement en cours…');
+        await window.tfcElectron.reloadFromDist();
+      } else {
+        setDeltaProgress(res.message);
+      }
+    } catch (err) {
+      setDeltaProgress(err instanceof Error ? err.message : 'Erreur lors de la mise à jour.');
+    } finally {
+      unsub?.();
+      setInstallingDelta(false);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-4">
@@ -248,16 +292,38 @@ export const ChangelogModal: React.FC<ChangelogModalProps> = ({ onClose }) => {
                       : ''}
                   </span>
                 </div>
-                {installerAsset && (
-                  <a
-                    href={installerAsset.browser_download_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                  >
-                    <Download size={12} />
-                    Télécharger {installerAsset.name}
-                  </a>
+                <div className="flex flex-wrap items-center gap-2">
+                  {hasNewerVersion &&
+                    hasDeltaAsset &&
+                    Boolean(window.tfcElectron?.runStartupUpdateCheck) && (
+                      <button
+                        type="button"
+                        disabled={installingDelta}
+                        onClick={() => void handleInstallDeltaNow()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
+                      >
+                        {installingDelta ? (
+                          <Loader2 size={12} className="animate-spin" />
+                        ) : (
+                          <Sparkles size={12} />
+                        )}
+                        Mettre à jour maintenant
+                      </button>
+                    )}
+                  {installerAsset && (
+                    <a
+                      href={installerAsset.browser_download_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                    >
+                      <Download size={12} />
+                      Télécharger {installerAsset.name}
+                    </a>
+                  )}
+                </div>
+                {deltaProgress && (
+                  <p className="w-full pt-1 text-[11px] text-cyan-200">{deltaProgress}</p>
                 )}
               </div>
             )}

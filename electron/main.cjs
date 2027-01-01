@@ -4,6 +4,7 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const nativeBuilder = require('./nativeBuilder.cjs');
+const autoUpdater = require('./autoUpdater.cjs');
 
 const MIME_MAP = {
   '.html': 'text/html; charset=utf-8',
@@ -356,14 +357,15 @@ function getDistPath() {
 
   if (app.isPackaged) {
     try {
-      const localAppData = process.env.LOCALAPPDATA || path.join(require('os').homedir(), 'AppData', 'Local');
-      const liveRoot = path.join(localAppData, 'TeamFrCompilator');
+      const liveRoot = autoUpdater.getLiveRootDir();
       const liveDist = path.join(liveRoot, 'live-dist');
       const manifestPath = path.join(liveRoot, 'live-manifest.json');
       if (fs.existsSync(path.join(liveDist, 'index.html')) && fs.existsSync(manifestPath)) {
         const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
-        const pkgStat = fs.statSync(path.join(packagedDist, 'index.html'));
-        if (new Date(manifest.builtAt).getTime() > pkgStat.mtimeMs) {
+        if (
+          manifest?.version &&
+          autoUpdater.compareSemver(manifest.version, app.getVersion()) >= 0
+        ) {
           if (manifest.pendingUpdate) {
             manifest.pendingUpdate = false;
             fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
@@ -574,6 +576,30 @@ app.whenReady().then(async () => {
       shell.showItemInFolder(targetPath);
     } else {
       void shell.openPath(nativeBuilder.getExportsDir());
+    }
+  });
+
+  ipcMain.handle('tfc:getAppVersionInfo', () => {
+    return autoUpdater.getEffectiveVersionInfo(app);
+  });
+
+  ipcMain.handle('tfc:runStartupUpdateCheck', (evt, options) => {
+    const sender = evt.sender;
+    return autoUpdater.checkAndInstallDeltaUpdate(app, {
+      downloadIfAvailable: options?.downloadIfAvailable !== false,
+      onStatus: (status) => {
+        if (!sender.isDestroyed()) sender.send('tfc:updateStatus', status);
+      },
+    });
+  });
+
+  ipcMain.handle('tfc:reloadFromDist', (evt) => {
+    const win = BrowserWindow.fromWebContents(evt.sender);
+    if (win) {
+      const distPath = getDistPath();
+      void win.loadFile(path.join(distPath, 'index.html'), {
+        query: { tfc_updated: '1' },
+      });
     }
   });
 

@@ -21,6 +21,9 @@ import { MetadataModal } from './components/MetadataModal';
 import { ExportNativeModal } from './components/ExportNativeModal';
 import { AppSettingsModal } from './components/AppSettingsModal';
 import { ChangelogModal } from './components/ChangelogModal';
+import { StartupUpdater } from './components/StartupUpdater';
+
+declare const __APP_VERSION__: string;
 
 type ViewState =
   | { screen: 'home' }
@@ -33,6 +36,10 @@ type ModalState =
   | { open: true; mode: 'update-files'; app: InstalledAppMetadata };
 
 export const App: React.FC = () => {
+  const [startupReady, setStartupReady] = useState(false);
+  const [effectiveVersion, setEffectiveVersion] = useState(
+    typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '1.2.1'
+  );
   const [apps, setApps] = useState<InstalledAppMetadata[]>([]);
   const [envInfo, setEnvInfo] = useState<StorageEnvironmentInfo | null>(null);
   const [view, setView] = useState<ViewState>({ screen: 'home' });
@@ -140,11 +147,23 @@ export const App: React.FC = () => {
     }
   };
 
+  if (!startupReady) {
+    return (
+      <StartupUpdater
+        onReady={(resolvedVersion) => {
+          if (resolvedVersion) setEffectiveVersion(resolvedVersion);
+          setStartupReady(true);
+        }}
+      />
+    );
+  }
+
   return (
     <>
       <HomeView
         apps={apps}
         envInfo={envInfo}
+        appVersion={effectiveVersion}
         bannerMessage={banner}
         onDismissBanner={() => setBanner(null)}
         onNewApp={() => setModal({ open: true, mode: 'create' })}
@@ -217,7 +236,10 @@ export const App: React.FC = () => {
       )}
 
       {showChangelog && (
-        <ChangelogModal onClose={() => setShowChangelog(false)} />
+        <ChangelogModal
+          currentVersion={effectiveVersion}
+          onClose={() => setShowChangelog(false)}
+        />
       )}
     </>
   );
